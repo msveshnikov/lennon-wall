@@ -598,7 +598,7 @@ func hint(text: String, sec := 2.5) -> void:
 
 func _place_hint() -> void:
 	var f := _hint.get_theme_font("font")
-	var most := minf(size.x - 48.0, 620.0) - 34.0
+	var most := minf(size.x - 48.0, 700.0) - 34.0
 	_hint.size = Vector2(minf(f.get_string_size(_hint.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 18).x + 2.0, most) + 34.0, 0)
 	_hint.size.y = _hint.get_minimum_size().y
 	_hint.position = Vector2((size.x - _hint.size.x) * 0.5, _hint_y)

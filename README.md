@@ -1,7 +1,7 @@
 # Стена Леннона
 Общая стена для граффити в вебе. Диздок: `docs/Wall_GDD.md`. Адрес: https://maxims.top/wall/
 
-Сделаны **этапы 0–3**: сверка клиента и сервера, вся стена с инструментами, общая стена с сохранением, модерация. Дальше этап 4, только по слову владельца.
+Сделаны **этапы 0–4**: сверка клиента и сервера, вся стена с инструментами, общая стена с сохранением, модерация, красота (предметы, улица, звук, два языка). Дальше этап 5, только по слову владельца.
 
 ## Где что
 - `client/` Godot 4.8, Compatibility, веб без потоков
@@ -11,6 +11,8 @@
   - `scripts/stroke_path.gd` + `shaders/dab.gdshader` формула мазка, пара к `renderer/src/lib.rs` (см. `BRUSH_SPEC.md`)
 - `renderer/` эталон на Rust → WASM (`~/.cargo/bin/cargo build --release --target wasm32-unknown-unknown`)
 - `client/web/` загрузчик страницы: `load.js` (занавес, загрузка плиток вместе с движком), `decode.js` + `decoder/` (Rust → `decode.wasm`, распаковка WebP в рабочих потоках, бит в бит как libwebp)
+- `client/web/sound.js` + `sfx/` звук мимо движка: `wallSound.hold()` каждый кадр, пока ведут, `once()` удары. Качается после первого касания, выключенный не качается вовсе. Папка `client/web` закрыта от Godot файлом `.gdignore`
+- Язык и «звук выключен» помнит браузер (`localStorage`: `wall.lang`, `wall.mute`, `wall.seen`), кнопка с тремя чертами
 - `encoder/` Rust + libwebp, процесс `wall-encoder` (уровни 0–1 без потерь, дальше q90)
 - `server/` Node, служба `wall-server` на 8097. `server.js` сеть, протокол (описан в начале файла) и ограничения; `store.js` журнал SQLite; `painter.js` поток с эталоном, держит всю стену в памяти (~430 МБ); `desk.js` поток модератора (чей мазок под точкой); `admin.js` и `admin/` страница модератора; `backup.js` копия
 - `~/wall-data` журнал `wall.db`, снимки и плитки. **Это сама стена**, копия каждую ночь, см. ниже
@@ -41,18 +43,22 @@
 
 ## Начальный рисунок
 `tools/align_a.py`, `rectify.py` → `make_canvas.py` (полотно 10240×2560 из фото) → `cut_tiles.py` (плитки 264×264, `build/base`, меняя рисунок, поднять `v` в манифесте).
-Текстуры: `make_textures.py` (брызги, щетина), `make_textures2.py` (остальное; нужны PNG трафаретов: `assets/svg/stencils.py build/sten`, потом `tools/raster.js`). Предметы: `assets/svg/icons.py client/assets/ui`.
+Текстуры: `make_textures.py` (брызги, щетина), `make_textures2.py` (остальное; нужны PNG трафаретов: `assets/svg/stencils.py build/sten`, потом `tools/raster.js`). Мостовая: `tools/make_cobble.py`. Значки кнопок: `assets/svg/icons.py client/assets/ui`, шрифт `assets/svg/font.py`.
+
+## Предметы и улица (Blender, без видеокарты)
+`. build/env.sh; $P assets/blender/masks.py build/props` (запускать из `assets/blender`), затем `SPP=200 blender -b --factory-startup -P assets/blender/props.py -- $PWD/build/props [имя]`, так же `crate.py` → `build/crate`, `$P assets/blender/pack.py`. Улица: `trees.py` → `build/street`, `$P tools/make_street.py`.
+Предмет снят дважды, с чёрной и белой краской; `prop.gdshader` складывает их в любой цвет: A + B * краска. Звуки: `$P assets/sfx/make.py`.
 
 ## Проверки
 - `tests/parity.sh` шейдер против эталона, поля плиток, пересборка
-- `tests/view.sh <папка>` снимки улицы
+- `tests/view.sh <папка>` снимки улицы; `SCENE=ui tests/view.sh <папка>` один интерфейс на пяти экранах, минута
 - `tests/journal.sh` боты, kill -9, отмена, вход посреди мазка: стена байт в байт равна проигранному заново журналу
 - `tests/run_e2e.sh <папка> two` три настоящих браузера и перезапуск сервера; `tests/abuse.js <порт>` мусор и флуд, **только временный сервер**
 - `node tests/live.js <папка>` живой сайт: мазок и отмена (следа не остаётся, если дошёл до конца)
-- `tests/all.sh <папка>` всё подряд, минут 20. Отдельно: `rollback.js` готовность этапа 3, `run_e2e.sh <папка> mod|first|enter` жалоба и модератор, первый кадр, вход при чужом рисовании; `stress.js` нагрузка; `backup.js` копия и восстановление
+- `tests/all.sh <папка>` всё подряд, минут 20. Отдельно: `rollback.js` готовность этапа 3, `run_e2e.sh <папка> mod|first|enter|sound` жалоба и модератор, первый кадр, вход при чужом рисовании, звук и язык; `stress.js` нагрузка; `backup.js` копия и восстановление
 - Перед командами: `. build/env.sh`
 - `tests/native.sh <папка> [ШxВ]` весь сценарий без браузера; `tests/run_e2e.sh <папка> phone|low|wide|flow '?noscale'` браузер с касаниями
-- На сайте: `?autotest=1` сам рисует всем подряд, `?noscale` не снижает чёткость на слабой видеокарте
+- На сайте: `?autotest=1` сам рисует всем подряд, `?noscale` не снижает чёткость на слабой видеокарте, листва замирает, подсказки новичку нет
 - Выкладка: `tools/deploy.sh`, вместе с сервером `tools/deploy.sh server`. Голову страницы (SEO, карточка соцсетей) пишет `tools/page.py`, картинка `assets/cover.jpg` из `client/tests/cover.tscn`. Замеры с устройств: `journalctl -u wall-server -o cat | grep '"stage":2'`
 
 ## Ловушки
@@ -65,3 +71,4 @@
 - Без видеокарты кадр длится 0,2–1 с, поэтому в тестах считать кадры, а не секунды
 - Поток отрисовки обязан отдавать управление: Node разбирает накопленные сообщения за один присест, и под нагрузкой плитки не публиковались совсем. Поэтому своя очередь ломтями по 40 мс в `painter.js`
 - Версию плитки объявлять только после записи файла, даже если картинка не изменилась (`t.file`)
+- Мини-карта держит в отрисовке холсты живых плиток: отдал холст, сразу перерисуй её (`map_stale`), иначе белое пятно
