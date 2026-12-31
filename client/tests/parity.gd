@@ -9,7 +9,7 @@ func _ready() -> void:
 	add_child(cv)
 	for l in WallCanvas.LODS:
 		cv._have.append({})
-	cv.max_live = 1000
+	cv.known = true
 	for q in JSON.parse_string(FileAccess.get_file_as_string(dir + "/strokes.json")):
 		var p := StrokePath.new()
 		p.tool = int(q.tool); p.paint = int(q.paint); p.r = q.radius / 8.0; p.rng_seed = int(q.seed); p.variant = int(q.variant)

@@ -142,7 +142,7 @@ painter.on('message', (m) => {
   }
   if (fresh.length) { const b = tilesMsg(fresh); for (const s of sessions) if (s.ready) send(s, b); }
   retire();
-  if (m.files) { stat.files += m.files; stat.kb += m.bytes / 1e3; stat.encodeMs = Math.max(stat.encodeMs, m.encodeMs); }
+  if (m.files) { stat.files += m.files; stat.kb += m.bytes / 1e3; stat.encodeMs = Math.max(stat.encodeMs, m.slowMs); }
   stat.busyMs += m.busyMs;
 });
 

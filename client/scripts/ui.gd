@@ -21,14 +21,16 @@ const TXT := {
 		"closer": "Подойди ближе или возьми валик на палке", "closer2": "Подойди ближе", "wait": "Ведро ещё наполняется",
 		"sten1": "Двигай трафарет одним пальцем, двумя поворачивай и меняй размер", "sten2": "Мышь двигает, колесо меняет размер, Shift + колесо поворачивает",
 		"sten3": "Крась поверх картона", "hand": "Рука: один палец двигает стену", "pip": "Коснись цвета на стене", "undo0": "Отменять нечего",
-		"net": "Нет связи, пробую ещё раз", "nopalm": "Ладонь ставят без трафарета"},
+		"net": "Нет связи, пробую ещё раз", "offline": "Нет связи со стеной, подключаюсь", "lost": "Связь прервалась, последний мазок не сохранился",
+		"undo1": "Отменить можно только в течение минуты", "reload": "Стена обновилась, перезагрузи страницу", "nopalm": "Ладонь ставят без трафарета"},
 	"en": {"spray": "Spray can", "marker": "Marker", "chalk": "Chalk", "brush": "Brush", "roller": "Roller", "pole": "Pole roller",
 		"bucket": "Bucket", "palm": "Handprint", "wide": "Wide", "thin": "Thin", "acryl": "Acrylic", "oil": "Oil", "left": "Left",
 		"right": "Right", "adult": "Adult", "child": "Child", "pin": "Fix in place", "move": "Move", "off": "Remove",
 		"closer": "Come closer or take the pole roller", "closer2": "Come closer", "wait": "The bucket is still filling up",
 		"sten1": "Drag the stencil with one finger, turn and resize with two", "sten2": "Drag to move, wheel to resize, Shift + wheel to turn",
 		"sten3": "Paint over the cardboard", "hand": "Hand: one finger moves the wall", "pip": "Touch a colour on the wall", "undo0": "Nothing to undo",
-		"net": "No connection, trying again", "nopalm": "Handprints go without a stencil"},
+		"net": "No connection, trying again", "offline": "No connection to the wall, reconnecting", "lost": "Connection lost, your last stroke was not saved",
+		"undo1": "You can undo only within a minute", "reload": "The wall was updated, reload the page", "nopalm": "Handprints go without a stencil"},
 }
 
 var t: Dictionary
@@ -50,6 +52,8 @@ var _hint := Label.new()
 var _hint_t := 0.0
 var _map := Control.new()
 var _map_live := Control.new()
+var _dots := Control.new()
+var _others := PackedVector2Array()   # где рисуют другие, доли стены
 var _picker: PanelContainer
 var _sten_row: PanelContainer
 var _ring := Control.new()
@@ -225,6 +229,13 @@ func _ready() -> void:
 		frame.draw_rect(r, Color(0, 0, 0, 0.5), false, 4.0)
 		frame.draw_rect(r, Color.WHITE, false, 2.0))
 	_map.add_child(frame)
+	_dots.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_dots.draw.connect(func():
+		var beat := 0.5 + 0.5 * sin(Time.get_ticks_msec() * 0.008)
+		for p in _others:
+			_dots.draw_circle(p * _map.size, 6.5, Color(0.1, 0.07, 0.05, 0.8))
+			_dots.draw_circle(p * _map.size, 3.0 + 2.0 * beat, Color(1.0, 0.83, 0.2)))
+	_map.add_child(_dots)
 	# Подсказка
 	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -395,6 +406,8 @@ func set_hidden(h: bool) -> void:
 	layout(size)
 
 func _process(dt: float) -> void:
+	if not _others.is_empty():
+		_dots.queue_redraw()
 	if _hint_t > 0.0:
 		_hint_t -= dt
 		_hint.modulate.a = clampf(_hint_t * 3.0, 0.0, 1.0)
@@ -425,6 +438,13 @@ func _draw_ring() -> void:
 func refresh_map(view: Rect2) -> void:
 	map_view = view
 	_map.get_node("Frame").queue_redraw()
+
+## Где сейчас рисуют другие, p в пикселях стены
+func show_others(p: PackedVector2Array, wall: Vector2) -> void:
+	_others.clear()
+	for q in p:
+		_others.append(q / wall)
+	_dots.queue_redraw()
 
 func refresh_map_paint() -> void:
 	_map_live.queue_redraw()

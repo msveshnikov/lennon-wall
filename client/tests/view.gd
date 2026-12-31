@@ -8,6 +8,7 @@ func _ready() -> void:
 	var v := WallView.new()
 	v.canvas = cv
 	add_child(v)
+	cv.known = true
 	cv.start(a[1])
 	while not cv.started():
 		await get_tree().process_frame

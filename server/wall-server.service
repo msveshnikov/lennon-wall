@@ -1,0 +1,20 @@
+[Unit]
+Description=Lennon Wall (maxims.top/wall)
+After=network.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/wall-server
+Environment=PORT=8097
+Environment=HOST=127.0.0.1
+Environment=DATA=/home/ubuntu/wall-data
+ExecStart=/usr/bin/node --no-warnings server.js
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+Nice=5
+MemoryMax=2G
+CPUQuota=250%
+
+[Install]
+WantedBy=multi-user.target

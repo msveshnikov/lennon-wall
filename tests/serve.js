@@ -3,7 +3,7 @@ const http = require('http'), fs = require('fs'), path = require('path'), net = 
 const T = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.png': 'image/png', '.webp': 'image/webp', '.json': 'application/json' };
 const root = path.join(__dirname, '../build/web'), up = { host: '127.0.0.1', port: +process.env.WALL_PORT || 8097 };
 http.createServer((q, r) => {
-  if (q.url.startsWith('/wall/tiles/')) return q.pipe(http.request({ ...up, path: q.url }, (a) => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }));
+  if (q.url.startsWith('/wall/tiles/')) return q.pipe(http.request({ ...up, path: q.url }, (a) => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }).on('error', () => { r.writeHead(502); r.end(); }));
   const u = path.normalize(q.url.split('?')[0].replace(/^\/wall\/?/, '/') || '/').replace(/\/$/, '/index.html');
   const f = u.startsWith('/base/') ? path.join(root, '..', u) : path.join(root, u);
   // JSON и скрипты сжимаем, как nginx

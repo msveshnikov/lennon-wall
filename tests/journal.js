@@ -77,6 +77,11 @@ async function paint(b, n) {
   spawnSync(path.join(__dirname, '../encoder/target/release/wall-encoder'), { input: Buffer.concat(enc), maxBuffer: 1e8 });
   for (const [a, b, k] of names) for (const c of ['_c.webp', '_m.webp']) { compared++; if (!fs.readFileSync(a + c).equals(fs.readFileSync(b + c))) { differ++; console.log('    отличается', k, c); } fs.unlinkSync(a + c); }
   check(differ === 0 && compared > 50, `стена после сбоя и перезапуска = чистому журналу: порций ${chunks}, отменено мазков ${hidden}, файлов сверено ${compared}, отличий ${differ}`);
-  const untouched = db.db.prepare('SELECT DISTINCT tile FROM tile_chunks').all().filter((r) => !last.tiles.get(`0/${tileXY(r.tile).x}_${tileXY(r.tile).y}`).v).length; check(untouched === 0, 'все задетые плитки опубликованы');
+  let forgotten = 0;
+  for (const r of db.db.prepare('SELECT DISTINCT tile FROM tile_chunks').all()) { // задетая плитка без новой версии обязана остаться начальным рисунком
+    const { x, y } = tileXY(r.tile), i = y * NX[0] + x, f = `${dir}/zero/${x}_${y}.z`; if (last.tiles.get(`0/${x}_${y}`).v) continue;
+    const zero = fs.existsSync(f) ? zlib.zstdDecompressSync(fs.readFileSync(f)) : Buffer.alloc(T * T * 8); if (!Buffer.concat([R.raw(wall[0], 0, i), R.raw(wall[0], 1, i)]).equals(zero)) forgotten++;
+  }
+  check(forgotten === 0, 'все изменившиеся плитки опубликованы');
   db.close(); srv.kill('SIGTERM'); await wait(500); console.log(bad ? 'ИТОГ: ОШИБКИ ' + bad : 'ИТОГ: верно'); process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e); srv?.kill('SIGKILL'); process.exit(1); });

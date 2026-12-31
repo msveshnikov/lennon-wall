@@ -1,5 +1,5 @@
 extends Node
-## Этап 1: вся стена для одного. Ввод, инструменты, трафарет, отмена. Связь с сервером только для замеров.
+## Ввод, инструменты, трафарет, отмена. Мазок рисуется сразу на экране и уходит на сервер через Outbox.
 
 const GESTURE_MS := 120        # второй палец за это время = жест, а не мазок
 const HOLD_SEC := 0.033
@@ -18,6 +18,7 @@ var canvas := WallCanvas.new()
 var view := WallView.new()
 var ui := WallUI.new()
 var net := WallNet.new()
+var outbox := Outbox.new()
 var card := StencilCard.new()
 var hand_mark := MeshInstance3D.new()
 
@@ -71,6 +72,9 @@ var slow_t := 0.0
 var cpu_ms := 0.0              # сколько занял этот скрипт в прошлом кадре
 var map_t := 0.0
 var autotest: Node
+var look_t := 0.0
+var looked := []               # что сервер знает о нашем экране
+var tell_state := false        # ?state: состояние для проверок в window.wallState
 var no_scale := false          # ?noscale: для снимков на сервере без видеокарты
 
 func _ready() -> void:
@@ -81,10 +85,23 @@ func _ready() -> void:
 		sizes[k] = TOOLS[k][4]
 	var phone := OS.has_feature("web_android") or OS.has_feature("web_ios")
 	if phone:
-		canvas.max_live = 90
 		canvas.max_cached = 110
 	add_child(net)
 	add_child(canvas)
+	outbox.net = net
+	outbox.canvas = canvas
+	net.welcomed.connect(_on_welcome)
+	net.lost.connect(_on_lost)
+	net.rejected.connect(func(why): if why == "reload": ui.hint(ui.t.reload, 60.0))
+	net.tiles_came.connect(canvas.on_tiles)
+	net.begun.connect(outbox.begun)
+	net.acked.connect(outbox.acked)
+	net.far_begun.connect(canvas.far_begin)
+	net.far_points.connect(canvas.far_points)
+	net.far_ended.connect(canvas.far_end)
+	net.undone.connect(canvas.undone)
+	net.undo_refused.connect(canvas.refetch)
+	net.others.connect(func(p): ui.show_others(p, WallView.WALL * WallView.PXM))
 	view.canvas = canvas
 	add_child(view)
 	add_child(card)
@@ -108,16 +125,17 @@ func _ready() -> void:
 	ui.stencil_picked.connect(_on_stencil)
 	ui.action.connect(_on_action)
 	ui.go_to.connect(func(u): view.look_at_x(Vector2(u.x * WallView.WALL.x, (1.0 - u.y) * WallView.WALL.y)))
-	canvas.start(net.base + "/base")
+	canvas.start(net.base)
 	get_viewport().size_changed.connect(_layout)
 	get_viewport().msaa_3d = Viewport.MSAA_DISABLED if phone else Viewport.MSAA_4X
 	_layout()
 	_select_tool(0)
 	canvas.warm_up()
-	net.report({"t": "device", "stage": 1, "gpu": RenderingServer.get_video_adapter_name(), "px": [view.screen.x, view.screen.y], "scale": view.dpr,
+	net.report({"t": "device", "stage": 2, "gpu": RenderingServer.get_video_adapter_name(), "px": [view.screen.x, view.screen.y], "scale": view.dpr,
 		"touch": ui.touch, "os2": "android" if OS.has_feature("web_android") else ("ios" if OS.has_feature("web_ios") else "pc")})
 	var query := str(JavaScriptBridge.eval("location.search", true)) if OS.has_feature("web") else " ".join(OS.get_cmdline_user_args())
 	no_scale = query.contains("noscale")
+	tell_state = query.contains("state")
 	if query.contains("autotest"):
 		autotest = load("res://scripts/autotest.gd").new()
 		autotest.main = self
@@ -231,9 +249,45 @@ func _on_action(a: String) -> void:
 
 func undo() -> void:
 	_end()
-	drips.clear()
-	if not canvas.undo():
+	if not net.online:
+		ui.hint(ui.t.offline)
+		return
+	if canvas.actions.is_empty():
 		ui.hint(ui.t.undo0, 1.5)
+		return
+	var list := canvas.undo()
+	if list.is_empty():
+		ui.hint(ui.t.undo1, 2.5)
+		return
+	drips = drips.filter(func(d): return not list.has(d.s))
+	outbox.undo(list)
+
+# ---------- связь ----------
+
+func _on_welcome(table: PackedByteArray) -> void:
+	canvas.welcome(table)
+	looked = []
+
+## Обрыв: начатый мазок сервер не получил целиком, после входа стена придёт с сервера заново
+func _on_lost() -> void:
+	drawing = false
+	bucket_wait = false
+	stroke = null
+	fresh = PackedFloat32Array()
+	drips.clear()
+	ui.show_others(PackedVector2Array(), Vector2.ONE)
+	ui.hint(ui.t.lost if outbox.reset() else ui.t.offline, 4.0)
+
+func _tell_view(dt: float) -> void:
+	look_t += dt
+	if look_t < 0.15 or not net.online or not canvas.started():
+		return
+	var r := view.visible_px()
+	var now := [Rect2i(r), view.lod]
+	if now != looked:
+		look_t = 0.0
+		looked = now
+		net.look(r, view.lod)
 
 # ---------- ввод ----------
 
@@ -434,6 +488,9 @@ func _press(p: Vector2) -> void:
 	if mode == "pipette":
 		_pick(p)
 		return
+	if not net.online:
+		ui.hint(ui.t.reload if net.stopped else ui.t.offline)
+		return
 	var k: String = WallUI.TOOLS[tool_i]
 	if k != "pole" and k != "palm" and radius() * 2.0 / WallView.PXM * view.ppm < MIN_LINE:
 		ui.hint(ui.t.closer if k != "bucket" else ui.t.closer2)
@@ -488,7 +545,11 @@ func _release(p: Vector2) -> void:
 			_end()
 
 func _eighth(p: Vector2) -> Vector2i:
-	return Vector2i((view.to_wall(p) * 8.0).round())
+	return _on_wall(view.to_wall(p))
+
+## Точка стены в 1/8 px. За край можно вести, но недалеко: дальше сервер не примет
+func _on_wall(p: Vector2) -> Vector2i:
+	return Vector2i((p.clamp(Vector2(-380, -380), WallView.WALL * WallView.PXM + Vector2(380, 380)) * 8.0).round())
 
 func _pick(p: Vector2) -> void:
 	ui.color = canvas.pick(view.to_wall(p).clamp(Vector2.ZERO, WallView.WALL * WallView.PXM - Vector2.ONE), Color(0.67, 0.66, 0.64))
@@ -516,6 +577,8 @@ func _begin(p: Vector2) -> void:
 	if path.tool == StrokePath.SPRAY:
 		path.variant = nozzle
 	stroke = canvas.begin(path)
+	stroke.hold = true
+	outbox.add(stroke)
 	frames.clear()
 	pole = view.to_wall(p)
 	pole_v = Vector2.ZERO
@@ -524,10 +587,19 @@ func _begin(p: Vector2) -> void:
 	_add(_eighth(p))
 
 func _add(q: Vector2i) -> void:
-	last_pt = q
 	last_us = Time.get_ticks_usec()
 	hold_t = 0.0
+	# Издалека палец за кадр проходит метры, а в порции помещается шаг до 8 м: режем
+	var far := maxi(absi(q.x - last_pt.x), absi(q.y - last_pt.y)) if not stroke.out.is_empty() or stroke.part else 0
+	var n := ceili(far / 20000.0)
+	for i in range(1, n):
+		_point(last_pt + (q - last_pt) * i / n)
+	_point(q)
+	last_pt = q
+
+func _point(q: Vector2i) -> void:
 	path.point(q.x / 8.0, q.y / 8.0, fresh)
+	stroke.out.append(q)
 
 func _show(s: PaintStroke, d: PackedFloat32Array) -> void:
 	var m := canvas.paint(s, d)
@@ -543,6 +615,7 @@ func _end() -> void:
 	_show(stroke, fresh)
 	fresh = PackedFloat32Array()
 	canvas.finish(stroke)
+	stroke.hold = false
 	stroke = null
 	pole_stop = -1.0
 	_report_frames()
@@ -553,13 +626,15 @@ func _cancel() -> void:
 	if stroke:
 		stroke = null
 		fresh = PackedFloat32Array()
-		canvas.cancel()
+		outbox.undo(canvas.undo())
 
 func _one(q: StrokePath, at: Vector2, same := false) -> void:
 	var s := canvas.begin(q, same)
 	var d := PackedFloat32Array()
-	var e := Vector2i((at * 8.0).round())
+	var e := _on_wall(at)
 	q.point(e.x / 8.0, e.y / 8.0, d)
+	s.out.append(e)
+	outbox.add(s)
 	_show(s, d)
 	canvas.finish(s)
 
@@ -580,7 +655,10 @@ func _splash() -> void:
 		var q := make_path(StrokePath.MARKER, StrokePath.ACRYL, randf_range(2.2, 5.5) * clampf(r / 150.0, 0.6, 1.3))
 		var x := at.x + randf_range(-0.5, 0.5) * r
 		var y := at.y + r * randf_range(0.15, 0.4)
-		drips.append({"p": q, "s": canvas.begin(q, true), "x": x, "y": y, "y0": y, "len": r * randf_range(0.35, 1.7), "t": -randf_range(0.0, 0.6), "dur": randf_range(1.4, 3.2), "w": randf() * TAU})
+		var s := canvas.begin(q, true)
+		s.every = 250
+		outbox.add(s)
+		drips.append({"p": q, "s": s, "x": x, "y": y, "y0": y, "len": r * randf_range(0.35, 1.7), "t": -randf_range(0.0, 0.6), "dur": randf_range(1.4, 3.2), "w": randf() * TAU})
 
 func _run_drips(dt: float) -> void:
 	for d in drips.duplicate():
@@ -592,7 +670,9 @@ func _run_drips(dt: float) -> void:
 		var out := PackedFloat32Array()
 		if y - d.y > 1.0 or k >= 1.0:
 			d.y = y
-			d.p.point(roundf((d.x + sin(y * 0.05 + d.w) * 0.8) * 8.0) / 8.0, roundf(y * 8.0) / 8.0, out)
+			var e := _on_wall(Vector2(d.x + sin(y * 0.05 + d.w) * 0.8, y))
+			d.p.point(e.x / 8.0, e.y / 8.0, out)
+			d.s.out.append(e)
 		if k >= 1.0:
 			d.p.end(out)
 		_show(d.s, out)
@@ -610,7 +690,7 @@ func _run_pole(dt: float) -> void:
 		pole_v += ((goal - pole) * 70.0 - pole_v * 11.0) * h
 		pole += pole_v * h
 	var sway := Vector2(sin(pole_t * 5.3), cos(pole_t * 4.1)) * minf(pole_v.length() * 0.012, 7.0)
-	var q := Vector2i(((pole + sway) * 8.0).round())
+	var q := _on_wall(pole + sway)
 	if q.distance_to(last_pt) > 8.0:
 		_add(q)
 	if pole_stop >= 0.0:
@@ -639,8 +719,13 @@ func _process(dt: float) -> void:
 		_show(stroke, fresh)
 		fresh = PackedFloat32Array()
 	_run_drips(dt)
+	if stroke and stroke.hold and press_age * 1000.0 >= GESTURE_MS and (moved >= 10.0 or press_age >= 0.45):
+		stroke.hold = false        # второй палец уже не превратит это в жест
+	if net.online:
+		outbox.flush()
 	canvas.update()
 	view.update(dt)
+	_tell_view(dt)
 	_show_pointer()
 	map_t += dt
 	var r := view.visible_px()
@@ -651,6 +736,8 @@ func _process(dt: float) -> void:
 	if map_t > 0.5:
 		map_t = 0.0
 		ui.refresh_map_paint()
+		if tell_state:
+			JavaScriptBridge.eval("window.wallState={same:%s,online:%s,live:%d,failed:%d,lod:%d,kb:%d}" % [canvas.same_as_server(), net.online, canvas.live_count(), canvas.failed, view.lod, canvas.bytes / 1000])
 		if canvas.failed > 0 and not canvas.started():
 			ui.hint(ui.t.net)
 	_watch_speed(dt)
@@ -667,14 +754,15 @@ func _show_pointer() -> void:
 		var b := Basis(Vector3.BACK, -hand_angle).scaled_local(Vector3(r if hand_right else -r, r, 1.0))
 		hand_mark.transform = Transform3D(b, Vector3(p.x, WallView.WALL.y - p.y, 0.006))
 		hand_mark.material_override.set_shader_parameter("tint", Vector3(ui.color.r, ui.color.g, ui.color.b))
-	ui.show_ring(pointer, radius() * (0.6 if k == "bucket" else 1.0) / WallView.PXM * view.ppm, hover and idle and k != "palm" and not ui.hidden_ui)
+	ui.show_ring(pointer, radius() * (0.6 if k == "bucket" else 1.0) / WallView.PXM * view.ppm, hover and idle and k != "palm" and not ui.hidden_ui and get_viewport().gui_get_hovered_control() == null)
 
 func _map_tiles() -> Array:
 	var out := []
 	for x in WallCanvas.NX[4]:
 		var t: WallCanvas.Tile = canvas.tiles.get(WallCanvas.key(4, x, 0))
-		if t and t.surf and t.surf.ready_to_show:
-			out.append([t.surf.tex(0), Rect2(x * 0.4, 0.0, 0.4, 1.6)])
+		var p := canvas._look(t) if t and (t.v > 0 or t.surf) else []
+		if not p.is_empty():
+			out.append([p[0], Rect2(x * 0.4, 0.0, 0.4, 1.6)])
 	return out
 
 # ---------- замеры ----------
@@ -689,7 +777,7 @@ func _report_frames() -> void:
 	for x in f:
 		total += x
 		slow += int(x > 0.034)
-	net.report({"t": "frames", "stage": 1, "n": f.size(), "fps": snappedf(f.size() / total, 0.1), "p95": snappedf(f[int(f.size() * 0.95)] * 1000.0, 0.1),
+	net.report({"t": "frames", "stage": 2, "n": f.size(), "fps": snappedf(f.size() / total, 0.1), "p95": snappedf(f[int(f.size() * 0.95)] * 1000.0, 0.1),
 		"max": snappedf(f[-1] * 1000.0, 0.1), "slow": slow, "tool": tool_key(), "r": radius(), "ppm": roundi(view.ppm), "lod": view.lod,
 		"live": canvas.live_count(), "scale": get_viewport().scaling_3d_scale, "auto": autotest != null})
 

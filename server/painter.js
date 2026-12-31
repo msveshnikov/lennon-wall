@@ -97,34 +97,36 @@ function encode(file, how, px) {
 }
 
 // ---- публикация ----
-function publish() {
+function publish(urgent = false) {
   const now = Date.now();
   if (backlog() > 60) return;
   const t0 = performance.now();
   lift();
-  const list = [], jobs = [], snaps = [];
-  for (let l = 0; l < LODS; l++) {
+  // При отмене важнее всего то, что видно на экране целиком, поэтому мелкие уровни вперёд
+  for (let i = 0; i < LODS; i++) {
+    const l = urgent ? LODS - 1 - i : i;
     for (const t of info[l]) {
       if (!t.dirty || now - t.at < (l < 3 ? publishMs : publishMs * 1.6) || now - t.since < Math.min(300, publishMs)) continue;
       t.dirty = false; t.at = now;
-      const h = R.pack(wall[l], t.x, t.y);
-      if (h !== t.hash) {
-        t.hash = h;
-        t.v = Math.max(t.last, t.v + 1);
-        jobs.push(encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, l < FINE ? 100 : 190, R.packed()));
-      }
+      const h = R.pack(wall[l], t.x, t.y), was = t.hash;
       t.a = applied;
-      list.push({ l, x: t.x, y: t.y, v: t.v, a: t.a });
-      if (l === 0 && t.chunks >= snapChunks) snaps.push(saveSnap(t));
+      if (h !== was) { t.hash = h; t.v = Math.max(t.last, t.v + 1); }
+      const q = { l, x: t.x, y: t.y, v: t.v, a: t.a };
+      if (h === was) done.list.push(q);
+      else encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, l < FINE ? 100 : 190, R.packed()).then(([c, m]) => { done.list.push(q); done.files++; done.bytes += c + m; done.slowMs = Math.max(done.slowMs, Date.now() - now); });
+      if (l === 0 && t.chunks >= snapChunks) done.snaps.push(saveSnap(t));
     }
   }
   busyMs += performance.now() - t0;
-  if (!list.length) return;
-  Promise.all(jobs).then((sizes) => {
-    parentPort.postMessage({ op: 'published', list, snaps, files: jobs.length, bytes: sizes.reduce((s, q) => s + q[0] + q[1], 0), busyMs, encodeMs: Date.now() - now });
-    busyMs = 0;
-  });
 }
+// Готовое отдаём сразу, не дожидаясь остальных: порядок между плитками не важен, при перезапуске отставшие найдутся по номерам
+const empty = () => ({ list: [], snaps: [], files: 0, bytes: 0, slowMs: 0 });
+let done = empty();
+setInterval(() => {
+  if (!done.list.length && !done.snaps.length) return;
+  parentPort.postMessage({ op: 'published', ...done, busyMs });
+  done = empty(); busyMs = 0;
+}, 60);
 
 parentPort.on('message', (m) => {
   const t0 = performance.now();
@@ -144,7 +146,7 @@ parentPort.on('message', (m) => {
         if (!t.dirty) t.hash = R.pack(wall[t.l], t.x, t.y);
       }
       parentPort.postMessage({ op: 'ready', ms: Math.round(performance.now() - t0) });
-      setInterval(publish, Math.min(250, publishMs));
+      setInterval(() => publish(), Math.min(250, publishMs));
       return;
     }
     case 'begin': R.begin(wall[0], m.s, m.sid); return;
@@ -156,7 +158,7 @@ parentPort.on('message', (m) => {
     case 'undo':
       applied = m.seq;
       for (const p of m.plans) { rebuild(p); const t = tile(0, p.x, p.y); t.moved = true; t.chunks = p.events.length; touch(t, m.seq, true); }
-      publish();
+      publish(true);
       break;
   }
   busyMs += performance.now() - t0;

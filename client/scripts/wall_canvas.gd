@@ -1,9 +1,9 @@
 class_name WallCanvas
 extends Node
 ## Вся стена плитками. Уровень 0 рисуется точно, мелкие уровни собираются из него усреднением.
-## Плитка бывает «спящей» (картинка с сервера) и «живой» (на видеокарте, по ней рисовали).
-
-signal progress(done: int, total: int)
+## Плитка бывает «спящей» (картинка с сервера) и «живой» (на видеокарте, поверх картинки лежат свежие мазки).
+## Эталон рисует сервер. У его плитки два номера: v последняя порция, которая её задела, a все порции до этого seq учтены.
+## Когда приходит новая картинка, учтённые куски мазков убираем, более новые кладём поверх; не осталось свежих, плитка засыпает.
 
 const T := 256
 const G := 4
@@ -11,49 +11,70 @@ const LODS := 7
 const NX: Array[int] = [40, 20, 10, 5, 3, 2, 1]
 const NY: Array[int] = [10, 5, 3, 2, 1, 1, 1]
 const UNDO_MAX := 20
-const BAKE_DABS := 2500          # столько старых отпечатков плитка держит до запекания
+const UNDO_MS := 60000
 const COARSE := 3                # уровни от этого и мельче держим в памяти всегда
+const QUIET_MS := 2500           # картинку места, где ещё рисуют у нас на глазах, не перекачиваем
+const MANY_DABS := 2500          # но и бесконечно копить отпечатки не даём
 
 class Tile:
 	var lod := 0
 	var x := 0
 	var y := 0
-	var state := 0               # 0 не загружена, 1 грузится, 2 готова
+	var k := 0
+	var ready := false           # картинка скачана
+	var busy := false            # качается
 	var c: Texture2D
 	var m: Texture2D
-	var packed: Array = []       # вытесненная живая плитка, сжатые [цвет, материал]
+	var v := 0                   # версия скачанной картинки
+	var a := 0                   # порции до этого seq в ней учтены
+	var want_v := 0              # что сейчас есть на сервере
+	var want_a := 0
+	var want_ms := -100000
+	var lazy := false            # всё новое в ней мы уже видели и нарисовали сами
+	var req_v := 0               # что качаем
+	var req_a := 0
 	var surf: TileSurface
-	var ck: TileSurface          # запечённые старые мазки
-	var strokes: Array[PaintStroke] = []
+	var pieces: Array[PaintStroke.Piece] = []
+	var unsure := 0              # сколько кусков ещё без номера
+	var top := 0                 # самый новый номер, который здесь нарисован, и на мелких уровнях тоже
+	var dabs := 0
 	var dirty := {}              # изменившиеся дети: ключ -> true
 	var chg := Rect2i()          # что изменилось в этом кадре, пиксели уровня
 	var used := 0
 	var parts: Array = [null, null]
 	func origin() -> Vector2i:
 		return Vector2i(x, y) * T
+	func newer(seq: int) -> bool:
+		return unsure > 0 or (top > seq and not pieces.is_empty())
 
-var base_url := ""
+var root_url := ""
 var version := 1
+var known := false               # версии плиток получены от сервера
 var target_lod := 0              # уровень, который сейчас на экране
-var max_live := 140
 var max_cached := 160
 var tiles := {}
-var actions: Array = []          # [номер, [мазки]]
+var actions: Array = []          # [номер, [мазки], время]
 var blank: ImageTexture
 var frame := 0
 var visible_keys := {}
 var loaded := 0
 var failed := 0
-var _have: Array = []            # по уровням: множество непустых плиток
+var bytes := 0
+var _have: Array = []            # по уровням: множество непустых плиток начального рисунка
+var _srv := {}                   # ключ -> [v, a]
 var _live: Array[Tile] = []
 var _pool: Array[TileSurface] = []
 var _http: Array[HTTPRequest] = []
 var _busy: Array = []
+var _near: Array[Tile] = []
 var _queue: Array[Tile] = []
 var _arrived: Array = []         # [плитка, что, байты]
 var _action := 0
-var _cur: Array[PaintStroke] = []
+var _open := 0                   # сколько своих мазков идёт
+var _far := {}                   # чужие начатые мазки: номер -> мазок
+var _drawn := {}                 # номера порций, которые нарисованы здесь
 var _retry_at := {}
+var _start_ms := 0
 
 func _ready() -> void:
 	var im := Image.create_empty(TileSurface.SIZE, TileSurface.SIZE, false, Image.FORMAT_RGBA8)
@@ -71,11 +92,12 @@ static func key(lod: int, x: int, y: int) -> int:
 	return (lod << 16) | (y << 8) | x
 
 func start(url: String) -> void:
-	base_url = url
+	root_url = url
+	_start_ms = Time.get_ticks_msec()
 	var h := HTTPRequest.new()
 	h.accept_gzip = false   # в вебе распаковывает сам браузер, вторая распаковка ломает ответ
 	add_child(h)
-	h.request(url + "/manifest.json")
+	h.request(url + "/base/manifest.json")
 	var r: Array = await h.request_completed
 	h.queue_free()
 	var j = JSON.parse_string(r[3].get_string_from_utf8()) if r[1] == 200 else null
@@ -99,7 +121,10 @@ func tile(lod: int, x: int, y: int) -> Tile:
 	var t: Tile = tiles.get(k)
 	if t == null:
 		t = Tile.new()
-		t.lod = lod; t.x = x; t.y = y
+		t.lod = lod; t.x = x; t.y = y; t.k = k
+		if _srv.has(k):
+			t.want_v = _srv[k][0]
+			t.want_a = _srv[k][1]
 		tiles[k] = t
 	return t
 
@@ -108,7 +133,7 @@ static func inside(lod: int, x: int, y: int) -> bool:
 
 # ---------- что показывать ----------
 
-## Лучшая готовая картинка для места: [цвет, материал, смещение и масштаб uv]
+## Лучшая готовая картинка для места: [цвет, материал, смещение и масштаб uv, уровень]
 func picture(lod: int, x: int, y: int) -> Array:
 	var ox := 0.0
 	var oy := 0.0
@@ -117,10 +142,9 @@ func picture(lod: int, x: int, y: int) -> Array:
 		var t: Tile = tiles.get(key(l, x, y))
 		if t:
 			t.used = frame
-			if t.surf and t.surf.ready_to_show:
-				return [t.surf.tex(0), t.surf.tex(1), Vector3(ox, oy, s), l]
-			if t.c:
-				return [t.c, t.m, Vector3(ox, oy, s), l]
+			var p := _look(t)
+			if not p.is_empty():
+				return [p[0], p[1], Vector3(ox, oy, s), l]
 		ox = (ox + (x & 1)) * 0.5
 		oy = (oy + (y & 1)) * 0.5
 		s *= 0.5
@@ -128,17 +152,19 @@ func picture(lod: int, x: int, y: int) -> Array:
 		y >>= 1
 	return [blank, blank, Vector3(0, 0, 1), LODS]
 
+## Что сейчас на плитке: [цвет, материал] или пусто
+func _look(t: Tile) -> Array:
+	if t.surf and t.surf.ready_to_show:
+		return [t.surf.tex(0), t.surf.tex(1)]
+	return [t.c, t.m] if t.c else []
+
 ## Видимое место стены в пикселях; вызывать при каждом сдвиге камеры
 func set_view(rect: Rect2, lod: int) -> void:
 	target_lod = lod
 	visible_keys.clear()
-	_queue.clear()
+	_near.clear()
 	if not started():
 		return
-	for l in range(LODS - 1, COARSE - 1, -1):
-		for y in NY[l]:
-			for x in NX[l]:
-				_want(tile(l, x, y))
 	var c := rect.get_center() / (T << lod)
 	var a := (rect.position / (T << lod)).floor()
 	var b := (rect.end / (T << lod)).floor()
@@ -148,41 +174,54 @@ func set_view(rect: Rect2, lod: int) -> void:
 			var t := tile(lod, x, y)
 			var out := x < a.x or y < a.y or x > b.x or y > b.y
 			if not out:
-				visible_keys[key(lod, x, y)] = true
+				visible_keys[t.k] = true
 			near.append([Vector2(x + 0.5, y + 0.5).distance_to(c) + (100.0 if out else 0.0), t])
 	near.sort_custom(func(p, q): return p[0] < q[0])
 	for n in near:
-		_want(n[1])
+		_near.append(n[1])
+	_line_up()
 
-func _want(t: Tile) -> void:
-	if t.state == 0 and not _queue.has(t):
-		_queue.append(t)
+func _shown(t: Tile) -> bool:
+	return t.lod >= COARSE or visible_keys.has(t.k)
 
 # ---------- загрузка ----------
 
-func _pump() -> void:
+## Нужна ли плитке картинка с сервера прямо сейчас
+func _needs(t: Tile) -> bool:
+	if t.busy:
+		return false
+	if not t.ready:
+		return true
+	if t.v == t.want_v:
+		return false
+	return not (t.surf and t.lazy and t.dabs < MANY_DABS and Time.get_ticks_msec() - t.want_ms < QUIET_MS)
+
+## Очередь: сначала основа живых плиток, потом мелкие уровни, потом то, что на экране
+func _line_up() -> void:
+	_queue.clear()
 	if not started():
 		return
-	# Живым плиткам основа нужнее всего
 	for t in _live:
-		if t.state == 0 and not _queue.has(t):
-			_queue.push_front(t)
+		if not t.ready and not t.busy:
+			_queue.append(t)
+	for l in range(LODS - 1, COARSE - 1, -1):
+		for y in NY[l]:
+			for x in NX[l]:
+				var t := tile(l, x, y)
+				if _needs(t):
+					_queue.append(t)
+	for t in _near:
+		if t.lod < COARSE and _needs(t):
+			_queue.append(t)
+
+func _pump() -> void:
+	if not started() or not (known or Time.get_ticks_msec() - _start_ms > 5000):
+		return
+	if frame % 8 == 0:
+		_line_up()
 	while not _queue.is_empty():
 		var t: Tile = _queue[0]
-		if t.state != 0:
-			_queue.pop_front()
-			continue
-		if not t.packed.is_empty():
-			_queue.pop_front()
-			t.state = 1
-			for i in 2:
-				_arrived.append([t, i, t.packed[i], true])
-			continue
-		if not _have[t.lod].has(Vector2i(t.x, t.y)):
-			_queue.pop_front()
-			_ready_base(t, blank, blank)
-			continue
-		if _retry_at.get(key(t.lod, t.x, t.y), 0) > Time.get_ticks_msec():
+		if not _needs(t) or _retry_at.get(t.k, 0) > Time.get_ticks_msec():
 			_queue.pop_front()
 			continue
 		var free: Array[int] = []
@@ -192,12 +231,18 @@ func _pump() -> void:
 		if free.size() < 2:
 			return
 		_queue.pop_front()
-		t.state = 1
+		t.busy = true
+		t.req_v = t.want_v
+		t.req_a = t.want_a
+		if t.req_v == 0 and not _have[t.lod].has(Vector2i(t.x, t.y)):
+			_arrive(t, blank, blank)
+			continue
 		t.parts = [null, null]
 		for i in 2:
 			_busy[free[i]] = [t, i]
-			var e := _http[free[i]].request("%s/%d/%d_%d_%s.webp?v=%d" % [base_url, t.lod, t.x, t.y, "cm"[i], version])
-			if e != OK:
+			var url := "%s/base/%d/%d_%d_%s.webp?v=%d" % [root_url, t.lod, t.x, t.y, "cm"[i], version] if t.req_v == 0 \
+				else "%s/tiles/1/%d/%d_%d_%d_%s.webp" % [root_url, t.lod, t.x, t.y, t.req_v, "cm"[i]]
+			if _http[free[i]].request(url) != OK:
 				_on_http(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray(), free[i])
 
 func _on_http(result: int, code: int, _h: PackedStringArray, body: PackedByteArray, slot: int) -> void:
@@ -206,112 +251,283 @@ func _on_http(result: int, code: int, _h: PackedStringArray, body: PackedByteArr
 	if job == null:
 		return
 	if result != HTTPRequest.RESULT_SUCCESS or code != 200:
-		var t: Tile = job[0]
-		t.state = 0
-		t.parts = [null, null]
-		_retry_at[key(t.lod, t.x, t.y)] = Time.get_ticks_msec() + 3000
-		failed += 1
+		_fail(job[0])
 		return
-	_arrived.append([job[0], job[1], body, false])
+	bytes += body.size()
+	_arrived.append([job[0], job[1], body])
+
+func _fail(t: Tile) -> void:
+	# вторая половина могла ещё не прийти, её ответ тоже надо отбросить
+	for i in _busy.size():
+		if _busy[i] and _busy[i][0] == t:
+			_http[i].cancel_request()
+			_busy[i] = null
+	t.busy = false
+	t.parts = [null, null]
+	_retry_at[t.k] = Time.get_ticks_msec() + 3000
+	failed += 1
 
 func _decode() -> void:
 	var t0 := Time.get_ticks_usec()
 	while not _arrived.is_empty() and Time.get_ticks_usec() - t0 < 5000:
 		var a: Array = _arrived.pop_front()
 		var t: Tile = a[0]
-		if t.state != 1:
+		if not t.busy:
 			continue
-		var im: Image
-		if a[3]:
-			im = Image.create_from_data(TileSurface.SIZE, TileSurface.SIZE, false, Image.FORMAT_RGBA8,
-				a[2].decompress(TileSurface.SIZE * TileSurface.SIZE * 4, FileAccess.COMPRESSION_ZSTD))
-		else:
-			im = Image.new()
-			if im.load_webp_from_buffer(a[2]) != OK:
-				t.state = 0
-				t.parts = [null, null]
-				_retry_at[key(t.lod, t.x, t.y)] = Time.get_ticks_msec() + 3000
-				continue
-			im.convert(Image.FORMAT_RGBA8)
+		var im := Image.new()
+		if im.load_webp_from_buffer(a[2]) != OK:
+			_fail(t)
+			continue
+		im.convert(Image.FORMAT_RGBA8)
 		t.parts[a[1]] = ImageTexture.create_from_image(im)
 		if t.parts[0] and t.parts[1]:
-			_ready_base(t, t.parts[0], t.parts[1])
+			_arrive(t, t.parts[0], t.parts[1])
 			t.parts = [null, null]
 
-func _ready_base(t: Tile, c: Texture2D, m: Texture2D) -> void:
-	t.state = 2
+func _arrive(t: Tile, c: Texture2D, m: Texture2D) -> void:
+	var first := not t.ready
+	t.busy = false
+	t.ready = true
 	t.c = c
 	t.m = m
+	t.v = t.req_v
+	t.a = t.want_a if t.want_v == t.v else t.req_a
 	t.used = frame
 	loaded += 1
-	if t.surf:
-		_rebuild(t)
+	_settle(t, true)
+	if first and t.surf:
+		t.chg = Rect2i(t.origin(), Vector2i(T, T))
 
 # ---------- живые плитки ----------
 
-func _acquire(t: Tile) -> TileSurface:
+func _acquire(origin: Vector2i) -> TileSurface:
 	var s: TileSurface = _pool.pop_back() if not _pool.is_empty() else null
 	if s == null:
 		s = TileSurface.new()
 		add_child(s)
-	s.origin = t.origin()
+	s.origin = origin
 	return s
 
 func _release(s: TileSurface) -> void:
 	s.recycle()
-	_pool.append(s)
+	if _pool.size() > 40:
+		s.queue_free()
+	else:
+		_pool.append(s)
 
 func _make_live(t: Tile) -> void:
 	if t.surf:
 		return
-	t.surf = _acquire(t)
+	t.surf = _acquire(t.origin())
 	_live.append(t)
 	t.used = frame
 	_put_base(t)
 
+func _sleep(t: Tile) -> void:
+	_forget_pieces(t)
+	t.dirty.clear()
+	t.chg = Rect2i()
+	if t.surf:
+		_release(t.surf)
+		t.surf = null
+		_live.erase(t)
+
+func _forget_pieces(t: Tile) -> void:
+	for p in t.pieces:
+		p.keys.erase(t.k)
+	t.pieces.clear()
+	t.unsure = 0
+	t.dabs = 0
+
 ## Основа плитки: своя, а пока её нет, растянутый кусок мелкого уровня.
 ## Без сглаживания: усреднение обратно даст те же самые пиксели.
 func _put_base(t: Tile) -> void:
-	if t.ck:
-		t.surf.reset(t.ck.tex(0), t.ck.tex(1))
-		return
-	if t.state == 2:
+	if t.ready:
 		t.surf.reset(t.c, t.m)
 		return
 	for l in range(t.lod + 1, LODS):
 		var k := l - t.lod
 		var p: Tile = tiles.get(key(l, t.x >> k, t.y >> k))
-		if p == null:
-			continue
-		if p.surf and p.surf.ready_to_show:
-			t.surf.reset(p.surf.tex(0), p.surf.tex(1), k, p.origin())
-			return
-		if p.c:
-			t.surf.reset(p.c, p.m, k, p.origin())
+		var q := _look(p) if p else []
+		if not q.is_empty():
+			t.surf.reset(q[0], q[1], k, p.origin())
 			return
 	t.surf.reset(blank, blank)
 
 func _rebuild(t: Tile) -> void:
 	_put_base(t)
 	if t.lod == 0:
-		for s in t.strokes:
-			t.surf.dabs(s.mesh())
-	else:
-		# Живые дети лягут поверх новой основы
-		for y in range(t.y * 2 - 1, t.y * 2 + 3):
-			for x in range(t.x * 2 - 1, t.x * 2 + 3):
-				if inside(t.lod - 1, x, y):
-					var c: Tile = tiles.get(key(t.lod - 1, x, y))
-					if c and c.surf:
-						t.dirty[key(c.lod, x, y)] = true
-	t.chg = Rect2i(t.origin(), Vector2i(T, T))
+		# Порядок краски общий для всех: по номерам сервера, неподтверждённое сверху
+		t.pieces.sort_custom(func(p, q):
+			if (p.seq == 0) != (q.seq == 0):
+				return q.seq == 0
+			return p.idx < q.idx if p.seq == q.seq else p.seq < q.seq)
+		for p in t.pieces:
+			t.surf.dabs(p.mesh())
+		return
+	# Дети, в которых есть что-то новее этой картинки, лягут поверх
+	for y in range(t.y * 2 - 1, t.y * 2 + 3):
+		for x in range(t.x * 2 - 1, t.x * 2 + 3):
+			if inside(t.lod - 1, x, y):
+				var c: Tile = tiles.get(key(t.lod - 1, x, y))
+				if c and (c.surf or (c.ready and c.v > t.a)):
+					t.dirty[c.k] = true
+
+## Картинка или её номер обновились: убрать учтённые куски, остальное положить поверх
+func _settle(t: Tile, rebase: bool) -> void:
+	if t.surf == null:
+		return
+	if t.lod == 0:
+		var left: Array[PaintStroke.Piece] = []
+		var dabs := 0
+		for p in t.pieces:
+			if p.seq == 0 or p.seq > t.a:
+				left.append(p)
+				dabs += p.dabs
+			else:
+				p.keys.erase(t.k)
+		t.pieces = left
+		t.dabs = dabs
+	if _fresh(t, t.a):
+		if rebase:
+			_rebuild(t)
+	elif t.v == t.want_v:
+		_sleep(t)
+	elif rebase:
+		_rebuild(t)
+
+## Есть ли на плитке или под ней краска новее seq
+func _fresh(t: Tile, seq: int) -> bool:
+	if t.lod == 0:
+		return t.newer(seq)
+	if t.top > seq:
+		return true
+	var x0 := (t.x << t.lod) - 1
+	var x1 := (t.x + 1) << t.lod
+	var y0 := (t.y << t.lod) - 1
+	var y1 := (t.y + 1) << t.lod
+	for q in _live:
+		if q.lod == 0 and q.x >= x0 and q.x <= x1 and q.y >= y0 and q.y <= y1 and q.unsure > 0:
+			return true
+	return false
+
+# ---------- новости с сервера ----------
+
+## После входа: какие версии у всех плиток. Всё своё неподтверждённое к этому моменту уже отброшено
+func welcome(table: PackedByteArray) -> void:
+	_srv.clear()
+	_far.clear()
+	_drawn.clear()
+	_open = 0
+	var o := 0
+	for l in LODS:
+		for y in NY[l]:
+			for x in NX[l]:
+				var v := table.decode_u32(o)
+				var a := table.decode_u32(o + 4)
+				o += 8
+				var k := key(l, x, y)
+				if v or a:
+					_srv[k] = [v, a]
+				var t: Tile = tiles.get(k)
+				if t:
+					t.want_v = v
+					t.want_a = a
+					t.lazy = false
+					t.top = 0
+					if t.v == v:
+						t.a = a
+	for t in _live.duplicate():
+		_sleep(t)
+	for q in actions:
+		q[1] = q[1].filter(func(s): return s.id > 0)
+	actions = actions.filter(func(q): return not q[1].is_empty())
+	known = true
+	_retry_at.clear()
+
+func on_tiles(list: Array) -> void:
+	var now := Time.get_ticks_msec()
+	for q in list:
+		var k := key(q[0], q[1], q[2])
+		_srv[k] = [q[3], q[4]]
+		var t: Tile = tiles.get(k)
+		if t == null:
+			continue
+		t.want_a = q[4]
+		if q[3] != t.want_v:
+			t.want_v = q[3]
+			t.want_ms = now
+			t.lazy = _drawn.has(q[3])
+		if t.ready and t.v == t.want_v:
+			t.a = t.want_a
+			_settle(t, false)
+
+func _mark_drawn(seq: int) -> void:
+	_drawn[seq] = true
+	if _drawn.size() > 8000:
+		for k in _drawn.keys().slice(0, 4000):
+			_drawn.erase(k)
+
+## Сервер дал номер нашей порции
+func confirm(p: PaintStroke.Piece, seq: int) -> void:
+	p.seq = seq
+	_mark_drawn(seq)
+	for k in p.keys:
+		var t: Tile = tiles[k]
+		t.unsure -= 1
+		_raise(t, seq)
+
+## Порция seq видна на плитке и на всех мелких над ней, с учётом полей
+func _raise(t: Tile, seq: int) -> void:
+	t.top = maxi(t.top, seq)
+	for l in range(1, LODS):
+		for y in range(maxi(t.y - 1, 0) >> l, mini((t.y + 1) >> l, NY[l] - 1) + 1):
+			for x in range(maxi(t.x - 1, 0) >> l, mini((t.x + 1) >> l, NX[l] - 1) + 1):
+				var p := tile(l, x, y)
+				p.top = maxi(p.top, seq)
+
+func far_begin(id: int, path: StrokePath) -> void:
+	var s := PaintStroke.new(path)
+	s.id = id
+	_far[id] = s
+
+func far_points(id: int, seq: int, pts: PackedInt32Array) -> void:
+	var s: PaintStroke = _far.get(id)
+	if s == null:
+		return
+	var d := PackedFloat32Array()
+	for i in range(0, pts.size(), 2):
+		s.path.point(pts[i] / 8.0, pts[i + 1] / 8.0, d)
+	_far_paint(s, seq, d)
+
+func far_end(id: int, seq: int) -> void:
+	var s: PaintStroke = _far.get(id)
+	if s == null:
+		return
+	var d := PackedFloat32Array()
+	s.path.end(d)
+	_far_paint(s, seq, d)
+	_far.erase(id)
+
+func _far_paint(s: PaintStroke, seq: int, d: PackedFloat32Array) -> void:
+	s.cut(seq)
+	paint(s, d)
+	s.piece.close()
+	s.piece = null
+	_mark_drawn(seq)
+
+## Кто-то отменил мазок, может быть и мы
+func undone(id: int) -> void:
+	_far.erase(id)
+	for t in _live.duplicate():
+		if t.lod == 0 and t.pieces.any(func(p): return p.stroke.id == id):
+			_drop_from(t, func(p): return p.stroke.id == id)
 
 # ---------- рисование ----------
 
 ## Заранее собрать шейдеры, чтобы первый мазок не дёрнулся
 func warm_up() -> void:
-	var t := Tile.new()
-	var s := _acquire(t)
+	var s := _acquire(Vector2i.ZERO)
 	s.reset(blank, blank)
 	s.down(blank, blank, Vector2i.ZERO)
 	var p := StrokePath.new()
@@ -327,14 +543,15 @@ func warm_up() -> void:
 func begin(path: StrokePath, same_action := false) -> PaintStroke:
 	if not same_action:
 		_action += 1
-		actions.append([_action, []])
+		actions.append([_action, [], Time.get_ticks_msec()])
 		if actions.size() > UNDO_MAX:
-			for s in actions.pop_front()[1]:
-				s.expired = true
+			actions.pop_front()
 	var s := PaintStroke.new(path)
 	s.action = _action
-	actions[-1][1].append(s)
-	_cur.append(s)
+	s.cut()
+	if not actions.is_empty():
+		actions[-1][1].append(s)
+	_open += 1
 	return s
 
 ## Новые отпечатки сразу на экран. Возвращает сетку, чтобы положить её и на картон трафарета
@@ -342,7 +559,11 @@ func paint(s: PaintStroke, d: PackedFloat32Array) -> ArrayMesh:
 	if d.is_empty():
 		return null
 	var rects: Array[Rect2] = []
-	var mesh := s.build(d, rects).mesh()
+	var b := s.build(d, rects)
+	var mesh := b.mesh()
+	var p := s.piece
+	p.batch.add(b)
+	p.dabs += rects.size()
 	var hit := {}
 	for r in rects:
 		var x0 := maxi(floori((r.position.x - G) / T), 0)
@@ -355,51 +576,69 @@ func paint(s: PaintStroke, d: PackedFloat32Array) -> ArrayMesh:
 				hit[k] = hit[k].merge(r) if hit.has(k) else r
 	for k in hit:
 		var t := tile(0, k & 255, (k >> 8) & 255)
+		if p.seq and p.seq <= t.want_a:
+			continue   # эта порция уже есть в картинке сервера
 		_make_live(t)
 		t.used = frame
-		if not s.tiles.has(k):
-			s.tiles[k] = true
-			t.strokes.append(s)
+		if not p.keys.has(k):
+			p.keys.append(k)
+			t.pieces.append(p)
+			if p.seq:
+				_raise(t, p.seq)
+			else:
+				t.unsure += 1
+		t.dabs += rects.size()
 		t.surf.dabs(mesh)
 		_changed(t, Rect2i(hit[k]).grow(2))
 	return mesh
 
 func finish(s: PaintStroke) -> void:
-	s.finish()
-	_cur.erase(s)
+	if not s.over:
+		s.over = true
+		_open -= 1
+		for a in actions:
+			if a[0] == s.action:
+				a[2] = Time.get_ticks_msec()
 
 func _changed(t: Tile, r: Rect2i) -> void:
 	r = r.intersection(Rect2i(t.origin(), Vector2i(T, T)))
 	if r.has_area():
 		t.chg = t.chg.merge(r) if t.chg.has_area() else r
 
-## Отменить последнее действие. Если оно ещё рисуется (потёки), вызывающий прекращает его сам
-func undo() -> bool:
-	if actions.is_empty():
-		return false
+## Убрать с экрана последнее действие. Возвращает его мазки, дальше их отменяет сервер. Пусто: отменять нечего или поздно
+func undo() -> Array:
+	if actions.is_empty() or Time.get_ticks_msec() - actions[-1][2] > UNDO_MS:
+		return []
 	var list: Array = actions.pop_back()[1]
 	for s in list:
-		_cur.erase(s)
-	_drop(list)
-	return true
+		if not s.over:
+			s.over = true
+			_open -= 1
+	for t in _live.duplicate():
+		if t.lod == 0 and t.pieces.any(func(p): return list.has(p.stroke)):
+			_drop_from(t, func(p): return list.has(p.stroke))
+	return list
 
-## Второй палец коснулся сразу: это был жест, а не мазок
-func cancel() -> void:
-	undo()
+func _drop_from(t: Tile, is_gone: Callable) -> void:
+	var left: Array[PaintStroke.Piece] = []
+	for p in t.pieces:
+		if is_gone.call(p):
+			p.keys.erase(t.k)
+			t.unsure -= int(p.seq == 0)
+			t.dabs -= p.dabs
+		else:
+			left.append(p)
+	t.pieces = left
+	_rebuild(t)
+	t.chg = Rect2i(t.origin(), Vector2i(T, T))
 
-func _drop(list: Array) -> void:
-	var hit := {}
-	for s in list:
-		for k in s.tiles:
-			var t: Tile = tiles[k]
-			t.strokes.erase(s)
-			hit[k] = t
-	for k in hit:
-		if hit[k].surf:
-			_rebuild(hit[k])
-
-func can_undo() -> bool:
-	return not actions.is_empty()
+## Отмену не приняли: наш экран мог разойтись с сервером, скачать всё заново
+func refetch() -> void:
+	for k in tiles:
+		var t: Tile = tiles[k]
+		if t.want_v:
+			t.v = -1
+			t.lazy = false
 
 # ---------- кадр ----------
 
@@ -409,18 +648,18 @@ func update() -> void:
 	_pump()
 	# Мелкие уровни: сначала самый мелкий, поэтому за кадр изменение поднимается на один уровень
 	var top := target_lod
-	if _cur.is_empty():
+	if _open <= 0 and (_far.is_empty() or frame % 12 == 0):
 		top = LODS - 1
 	for l in range(LODS - 1, 0, -1):
 		for t in _live:
-			if t.lod == l:
-				if not t.dirty.is_empty() and l <= top:
-					for k in t.dirty:
-						var c: Tile = tiles[k]
-						if c.surf and c.surf.ready_to_show:
-							t.surf.down(c.surf.tex(0), c.surf.tex(1), Vector2i(c.x, c.y) * 128 - t.origin())
-							_changed(t, Rect2i(Vector2i(c.x, c.y) * 128, Vector2i(128, 128)))
-					t.dirty.clear()
+			if t.lod == l and not t.dirty.is_empty() and l <= top:
+				for k in t.dirty:
+					var c: Tile = tiles[k]
+					var p := _look(c)
+					if not p.is_empty():
+						t.surf.down(p[0], p[1], Vector2i(c.x, c.y) * 128 - t.origin())
+						_changed(t, Rect2i(Vector2i(c.x, c.y) * 128, Vector2i(128, 128)))
+				t.dirty.clear()
 	var moved: Array[Tile] = []
 	for t in _live:
 		if t.chg.has_area():
@@ -431,7 +670,8 @@ func update() -> void:
 		t.chg = Rect2i()
 	for t in _live:
 		t.surf.flush()
-	_keep_house()
+	if frame % 10 == 0:
+		_keep_house()
 
 func _mark_parents(t: Tile) -> void:
 	var l := t.lod + 1
@@ -441,81 +681,42 @@ func _mark_parents(t: Tile) -> void:
 		for x in range(maxi(floori(float(a.x) / T), 0), mini(floori(float(b.x) / T), NX[l] - 1) + 1):
 			var p := tile(l, x, y)
 			_make_live(p)
-			p.dirty[key(t.lod, t.x, t.y)] = true
+			p.dirty[t.k] = true
 
 func _keep_house() -> void:
-	if not _cur.is_empty():
-		return
-	# Запечь мазки, которые уже не отменить
-	for t in _live:
-		if t.lod == 0 and t.state == 2 and not t.strokes.is_empty() and t.strokes[0].expired:
-			var n := 0
-			for s in t.strokes:
-				if not s.expired:
-					break
-				n += s.dabs
-			if n > BAKE_DABS:
-				if t.ck == null:
-					t.ck = _acquire(t)
-					t.ck.reset(t.c, t.m)
-				while not t.strokes.is_empty() and t.strokes[0].expired:
-					t.ck.dabs(t.strokes.pop_front().mesh())
-				t.ck.flush()
-				break
-	if frame % 10:
-		return
-	if _live.size() > max_live:
-		_evict()
+	# Живые плитки, всё содержимое которых сервер уже нарисовал, отпускаем
+	for t in _live.duplicate():
+		if t.unsure > 0 or not t.dirty.is_empty() or t.busy or _fresh(t, t.want_a):
+			continue
+		if t.ready and t.v == t.want_v:
+			t.a = t.want_a
+			_sleep(t)
+		elif not _shown(t) and not _waited(t):
+			_sleep(t)      # не на экране: качать новую картинку сейчас незачем
+			_unload(t)
+	# Давно не видимые картинки
 	var n := 0
 	var old: Tile = null
 	for k in tiles:
 		var t: Tile = tiles[k]
-		if t.state == 2 and t.lod < COARSE and t.c != blank and t.surf == null:
+		if t.ready and t.lod < COARSE and t.c != blank and t.surf == null and not t.busy:
 			n += 1
 			if not visible_keys.has(k) and (old == null or t.used < old.used):
 				old = t
 	if n > max_cached and old:
-		old.c = null
-		old.m = null
-		old.state = 0
+		_unload(old)
 
-## Давно не видимую живую плитку убрать с видеокарты в память
-func _evict() -> void:
-	var best: Tile = null
-	for t in _live:
-		if t.state != 2 or not t.dirty.is_empty() or visible_keys.has(key(t.lod, t.x, t.y)) or t.lod >= COARSE:
-			continue
-		if best and t.used >= best.used:
-			continue
-		var ok := true
-		for s in t.strokes:
-			ok = ok and s.expired
-		if ok and not _waited(t):
-			best = t
-	if best == null:
-		return
-	best.packed = []
-	for i in 2:
-		var im := best.surf.tex(i).get_image()
-		im.convert(Image.FORMAT_RGBA8)
-		best.packed.append(im.get_data().compress(FileAccess.COMPRESSION_ZSTD))
-	_release(best.surf)
-	best.surf = null
-	if best.ck:
-		_release(best.ck)
-		best.ck = null
-	best.strokes.clear()
-	best.c = null
-	best.m = null
-	best.state = 0
-	_live.erase(best)
+func _unload(t: Tile) -> void:
+	t.ready = false
+	t.c = null
+	t.m = null
 
+## Мелкие плитки над этой ещё показывают её мазки, а своей новой картинки не получили
 func _waited(t: Tile) -> bool:
-	if t.lod == LODS - 1:
-		return false
-	var k := key(t.lod, t.x, t.y)
-	for p in _live:
-		if p.lod == t.lod + 1 and (p.dirty.has(k) or (p.state != 2 and absi(p.x * 2 - t.x) < 3 and absi(p.y * 2 - t.y) < 3)):
+	for l in range(t.lod + 1, LODS):
+		var k := l - t.lod
+		var p: Tile = tiles.get(key(l, t.x >> k, t.y >> k))
+		if p and p.surf and _shown(p) and p.a < t.top:
 			return true
 	return false
 
@@ -523,14 +724,18 @@ func _waited(t: Tile) -> bool:
 func pick(p: Vector2, concrete: Color) -> Color:
 	var l := target_lod
 	var q := Vector2i(p) / (1 << l)
-	var t: Tile = tiles.get(key(l, q.x / T, q.y / T))
-	while t and not (t.surf or t.c) and l < LODS - 1:
+	var look := []
+	var t: Tile
+	while l < LODS:
+		t = tiles.get(key(l, q.x / T, q.y / T))
+		look = _look(t) if t else []
+		if not look.is_empty():
+			break
 		l += 1
 		q /= 2
-		t = tiles.get(key(l, q.x / T, q.y / T))
-	if t == null or not (t.surf or t.c):
+	if look.is_empty():
 		return concrete
-	var im: Image = (t.surf.tex(0) if t.surf and t.surf.ready_to_show else t.c).get_image()
+	var im: Image = look[0].get_image()
 	if im == null:
 		return concrete
 	var o := q - t.origin() + Vector2i(G, G)
@@ -545,9 +750,18 @@ func settled() -> bool:
 	if not started() or not _arrived.is_empty():
 		return false
 	for k in visible_keys:
-		if tiles[k].state != 2:
+		if not tiles[k].ready:
 			return false
 	for t in _live:
-		if t.state != 2 or not t.dirty.is_empty():
+		if not t.ready or not t.dirty.is_empty():
+			return false
+	return true
+
+## На экране ровно то, что нарисовал сервер
+func same_as_server() -> bool:
+	if not settled() or not _live.is_empty():
+		return false
+	for k in visible_keys:
+		if tiles[k].v != tiles[k].want_v:
 			return false
 	return true
