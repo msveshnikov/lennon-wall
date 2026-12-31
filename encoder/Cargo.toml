@@ -1,0 +1,8 @@
+[package]
+name = "wall-encoder"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+libwebp-sys = "0.9"
+[profile.release]
+opt-level = 3

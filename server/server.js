@@ -1,157 +1,320 @@
 'use strict';
-/* Стена Леннона, этап 0. Сервер рисует эталон одной плитки.
- * У каждого подключения своя плитка в памяти: общей стены и базы пока нет (это этап 2).
+/* Стена Леннона, этап 2: одна стена на всех. Этот поток держит связь, проверяет мазки, ведёт журнал и раздаёт порции;
+ * рисует и публикует плитки painter.js. Журнал: store.js.
  *
- * Сообщения двоичные, little-endian.
+ * Сообщения двоичные, little-endian. Координаты: 1/8 px стены. seq: общий порядок краски.
  * К серверу:
- *   1 hello         u8 версия протокола
- *   2 stroke_begin  u16 мазок, u8 инструмент, u8 краска, u8 r, g, b, u16 радиус (1/8 px), u32 seed
- *   3 chunk         u16 мазок, u16 порция, u8 n, i32 x, i32 y (1/8 px), (n-1) * (i16 dx, i16 dy)
- *   4 stroke_end    u16 мазок, u16 порция
- *   5 report        JSON: замеры клиента, только в журнал
- *   6 clear
+ *   1 hello   u8 версия, 16 байт секретного ключа (нули: новый человек)
+ *   2 begin   u16 мазок (номер у клиента), МАЗОК
+ *   3 chunk   u16 мазок, u16 порция, u8 n, i32 x, i32 y, (n-1) * (i16 dx, i16 dy)
+ *   4 end     u16 мазок, u16 порция
+ *   5 report  JSON: замеры клиента, только в журнал службы
+ *   6 view    u16 x0, y0, x1, y1 (px), u8 уровень
+ *   7 undo    u8 n, n * u32 мазок (номер на сервере)
  * К клиенту:
- *   101 welcome     строка: номер плитки для адресов
- *   102 ack         u16 мазок, u16 порция, u32 seq
- *   103 tile_update u32 версия; сама плитка по HTTP: /wall/tiles/{id}/0/0_0_{версия}_{c|m}.webp
- *   104 reject      строка: причина
+ *   101 welcome  16 байт ключа, u32 seq, u16 плиток, по уровням, строкам и столбцам: u32 v, u32 a
+ *   102 ack      u16 мазок, u16 порция, u32 seq
+ *   103 tiles    u16 n, n * (u8 уровень, u8 x, u8 y, u32 v, u32 a). v: версия файла, a: учтены все порции до этого seq
+ *   104 reject   строка: причина, дальше связь закрывается
+ *   105 begin    u32 мазок, МАЗОК
+ *   106 chunk    u32 мазок, u32 seq, u8 n, точки как в 3
+ *   107 end      u32 мазок, u32 seq
+ *   108 begun    u16 мазок у клиента, u32 мазок на сервере
+ *   109 undone   u32 мазок, u32 seq
+ *   110 presence u8 n, n * (u16 x, u16 y) px: где сейчас рисуют другие
+ *   111 kept     u32 мазок: отменить нельзя, поздно или не ваш
+ * МАЗОК, 28 байт: u8 инструмент, u8 вариант, u8 краска, u8 r, g, b, u16 радиус, u32 seed, u16 угол, u8 зеркало,
+ *   u8 трафарет (0 нет), i32 x, i32 y (центр), u16 угол, u16 сторона (px)
+ * Плитки по HTTP: /wall/tiles/{стена}/{уровень}/{x}_{y}_{v}_{c|m}.webp; v = 0: начальный рисунок, /wall/base/...
  */
 const http = require('http');
+const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 const { WebSocketServer } = require('ws');
+const { Store, tileId, tileXY } = require('./store.js');
+const { NX, NY, LODS, T, W, H, reach, tilesOf } = require('./geometry.js');
 
-const PORT = +process.env.PORT || 8097, HOST = process.env.HOST || '127.0.0.1';
-const PUBLISH_MS = +process.env.PUBLISH_MS || 3000;
-const LIMIT = { sessions: 200, perIp: 8, chunksPerSec: 40, points: 64, radiusMin: 16, radiusMax: 512, // порции, точки, стояние на месте и путь в px: сколько процессора может занять один человек
-  pointsPerSec: 400, holdsPerSec: 60, pathPerSec: 12000,
-  margin: 400 * 8, step: 1200 * 8, pointsPerStroke: 20000, idleMs: 15 * 60e3 };
+const env = (k, d) => (process.env[k] === undefined ? d : +process.env[k]);
+const PORT = env('PORT', 8097), HOST = process.env.HOST || '127.0.0.1';
+const DATA = process.env.DATA || path.join(__dirname, '../build/data');
+const PROTO = 2, WALL = 1, KEEP_MS = env('KEEP_MS', 3600e3), FLUSH_MS = 200;
+const LIMIT = {
+  sessions: 300, perIp: 20, newPerHour: 60,       // подключения; новых людей с одного адреса в час
+  open: 12, points: 64, pointsPerStroke: 20000, margin: 400 * 8, step: 4000 * 8,
+  undoMs: 65e3,                                   // клиент даёт 60 секунд
+  // Вёдра с жетонами: в секунду. Превышение не ошибка, а очередь: после обрыва связи порции приходят разом
+  chunk: 70, point: 600, hold: 80, area: 1.6e6, splat: 0.6, undo: 2,
+};
+// инструмент -> краска -> радиус от и до, px. Акрил у маркера: потёки
+const ALLOWED = [{ 0: [3, 110] }, { 1: [5, 70], 2: [5, 70] }, { 3: [2.5, 16], 1: [1, 8] }, { 4: [5, 26] }, { 1: [30, 160] }, { 1: [70, 256] }, { 1: [30, 46] }];
 const log = (o) => console.log(JSON.stringify(o));
 
-const workers = Array.from({ length: 2 }, () => {
-  const w = new Worker(path.join(__dirname, 'worker.js'));
-  w.on('message', onTile);
-  w.on('error', (e) => { log({ ev: 'worker_error', e: String(e) }); process.exit(1); }); // systemd поднимет заново
-  return w;
-});
-const sessions = new Map();
-const perIp = new Map();
-let next = 0;
+for (const l of NX.keys()) fs.mkdirSync(`${DATA}/tiles/${WALL}/${l}`, { recursive: true });
+fs.mkdirSync(DATA + '/snap', { recursive: true });
+const store = new Store(DATA + '/wall.db', WALL);
+const painter = new Worker(path.join(__dirname, 'painter.js'), { workerData: { data: DATA, publishMs: env('PUBLISH_MS', 3000), snapChunks: env('SNAP_CHUNKS', 50) } });
+const fatal = (e) => { log({ ev: 'fatal', e: String(e && e.stack || e) }); process.exit(1); }; // systemd поднимет заново, журнал на диске
+painter.on('error', fatal);
+painter.on('exit', () => { if (!closing) fatal('поток отрисовки остановился'); });
 
-function onTile(m) {
-  const s = sessions.get(m.id);
-  if (!s) return;
-  s.tiles.push({ v: m.v, c: Buffer.from(m.c), m: Buffer.from(m.m) });
-  while (s.tiles.length > 3) s.tiles.shift();
-  s.renderMs = m.ms;
-  const b = Buffer.alloc(5); b[0] = 103; b.writeUInt32LE(m.v, 1);
-  if (s.ws.readyState === 1) s.ws.send(b);
+// ---------- состояние ----------
+let closing = false, ready = false, seq = 0, strokeId = 0;
+const cur = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, () => ({ v: 0, a: 0 })));
+const sessions = new Set();
+const live = new Map();       // мазки, которые ещё не во всех опубликованных плитках: их получает каждый новый зритель места
+const undos = [];               // недавние отмены: снимок, снятый до того, как поток отрисовки узнал об отмене, негоден
+const perIp = new Map(), newTokens = new Map(), stale = new Map();
+
+{
+  const s = store.load();
+  // Запас: если последние порции пропали при сбое, их номера не должны достаться другим, адреса плиток вечные
+  seq = s.seq + (s.seq ? 1000 : 0); strokeId = s.stroke;
+  for (const t of s.tiles) { const q = tileXY(t.tile); cur[q.lod][q.y * NX[q.lod] + q.x] = { v: t.v, a: t.a }; }
+  const last = s.last.map((t) => ({ ...tileXY(t.tile), seq: t.seq }));
+  painter.postMessage({ op: 'load', seq, tiles: s.tiles.map((t) => ({ ...tileXY(t.tile), v: t.v, a: t.a })), last, plans: s.last.map((t) => store.plan(t.tile)) });
 }
 
+// ---------- сообщения клиенту ----------
+const send = (s, b) => {
+  if (s.ws.readyState !== 1) return;
+  if (s.ws.bufferedAmount > 6e6) return s.ws.terminate(); // не успевает читать: подключится заново и всё получит
+  s.ws.send(b);
+};
+const say = (type, size, f) => { const b = Buffer.alloc(1 + size); b[0] = type; f(b); return b; };
+const tilesMsg = (list) => say(103, 2 + list.length * 11, (b) => {
+  b.writeUInt16LE(list.length, 1);
+  list.forEach((t, i) => { const o = 3 + i * 11; b[o] = t.l; b[o + 1] = t.x; b[o + 2] = t.y; b.writeUInt32LE(t.v, o + 3); b.writeUInt32LE(t.a, o + 7); });
+});
+function welcome(s) {
+  const all = cur.flat();
+  send(s, say(101, 16 + 4 + 2 + all.length * 8, (b) => {
+    s.token.copy(b, 1); b.writeUInt32LE(seq, 17); b.writeUInt16LE(all.length, 21);
+    all.forEach((t, i) => { b.writeUInt32LE(t.v, 23 + i * 8); b.writeUInt32LE(t.a, 27 + i * 8); });
+  }));
+}
 function reject(s, why) {
   if (s.dead) return;
   s.dead = true;
-  log({ ev: 'reject', id: s.id.slice(0, 6), why });
-  if (s.ws.readyState === 1) s.ws.send(Buffer.concat([Buffer.from([104]), Buffer.from(why)]));
-  s.ws.close(1008, why);
+  log({ ev: 'reject', id: s.id, why });
+  send(s, Buffer.concat([Buffer.from([104]), Buffer.from(why)]));
+  s.ws.close(1008);
 }
 
-/** Ведро с жетонами: запас на 2 секунды */
-function take(s, key, rate, n) {
-  const now = Date.now(), q = s.bucket[key] || (s.bucket[key] = { v: rate * 2, t: now });
-  q.v = Math.min(rate * 2, q.v + (now - q.t) / 1000 * rate); q.t = now;
-  return (q.v -= n) >= 0;
+// ---------- раздача мазков ----------
+const hits = (b, r) => b[0] <= r[2] && b[2] >= r[0] && b[1] <= r[3] && b[3] >= r[1];
+const sees = (s, box) => s.view && !s.far && hits(box, s.view);
+function whole(s, st) { s.known.add(st.id); send(s, st.begin); for (const c of st.log) send(s, c); }
+function spread(st, msg, box) {
+  st.log.push(msg);
+  for (const s of sessions) {
+    if (s === st.by) continue;
+    if (s.known.has(st.id)) send(s, msg); // путь мазка непрерывен: начали слать, шлём до конца
+    else if (sees(s, box)) whole(s, st);
+  }
 }
-
-function changed(s, chunk, stroke) {
-  s.seq++;
-  const b = Buffer.alloc(9);
-  b[0] = 102; b.writeUInt16LE(stroke, 1); b.writeUInt16LE(chunk, 3); b.writeUInt32LE(s.seq, 5);
-  s.ws.send(b);
-  if (!s.timer) {
-    // не чаще раза в PUBLISH_MS
-    s.timer = setTimeout(() => {
-      s.timer = null; s.published = Date.now();
-      s.worker.postMessage({ op: 'publish', id: s.id, v: s.seq });
-    }, Math.max(PUBLISH_MS - (Date.now() - s.published), 300));
+/** Мазок целиком виден в опубликованных плитках: в памяти он больше не нужен */
+function retire() {
+  for (const st of live.values()) {
+    if (st.open) continue;
+    let ok = true;
+    for (const k of st.tiles) if (cur[0][(k >> 8) * NX[0] + (k & 255)].a < st.last) { ok = false; break; }
+    if (ok) { live.delete(st.id); for (const s of sessions) s.known.delete(st.id); }
   }
 }
 
+painter.on('message', (m) => {
+  if (m.op === 'ready') { ready = true; server.listen(PORT, HOST, () => log({ ev: 'start', port: PORT, seq, loadMs: m.ms })); return; }
+  if (m.op !== 'published') return;
+  const fresh = m.list.filter((t) => t.a >= cur[t.l][t.y * NX[t.l] + t.x].a);
+  for (const t of fresh) {
+    const i = t.y * NX[t.l] + t.x, old = cur[t.l][i];
+    if (old.v && old.v !== t.v) stale.set(`${t.l}/${t.x}_${t.y}_${old.v}`, Date.now());
+    cur[t.l][i] = { v: t.v, a: t.a };
+    t.id = tileId(WALL, t.l, t.x, t.y);
+  }
+  store.published(fresh);
+  for (const q of m.snaps) {
+    const id = tileId(WALL, 0, q.x, q.y);
+    if (undos.some((u) => u.tiles.has(id) && q.seq >= u.first && q.seq < u.seq)) fs.rm(`${DATA}/snap/${q.x}_${q.y}_${q.seq}.z`, () => {});
+    else store.checkpoint(id, q.seq, 200);
+  }
+  if (fresh.length) { const b = tilesMsg(fresh); for (const s of sessions) if (s.ready) send(s, b); }
+  retire();
+  if (m.files) { stat.files += m.files; stat.kb += m.bytes / 1e3; stat.encodeMs = Math.max(stat.encodeMs, m.encodeMs); }
+  stat.busyMs += m.busyMs;
+});
+
+// ---------- мазки ----------
+function stroke(b, o) {
+  const s = { tool: b[o], variant: b[o + 1], paint: b[o + 2], rgb: b.readUIntBE(o + 3, 3), radius: b.readUInt16LE(o + 6), seed: b.readUInt32LE(o + 8), angle: b.readUInt16LE(o + 12), mirror: b[o + 14], sten: null };
+  const r = ALLOWED[s.tool]?.[s.paint];
+  if (!r || s.radius < r[0] * 8 || s.radius > r[1] * 8 || s.variant > 3 || s.angle > 1023 || s.mirror > 1 || s.seed > 0x7fffffff) return null;
+  if (b[o + 15]) {
+    const q = { id: b[o + 15], x: b.readInt32LE(o + 16), y: b.readInt32LE(o + 20), angle: b.readUInt16LE(o + 24), size: b.readUInt16LE(o + 26) };
+    if (q.id > 7 || q.angle > 1023 || q.size < 80 || q.size > 1024 || q.x < 0 || q.y < 0 || q.x > W * 8 || q.y > H * 8 || s.tool === 6) return null;
+    s.sten = q;
+  }
+  return s;
+}
+const SIZE = 28;
+
+function addChunk(st, pts) { // pts null: конец мазка
+  seq++;
+  const tail = st.tail.concat(pts || []), far = reach(st.s.tool, st.s.radius / 8);
+  const tiles = tilesOf(tail, far), xs = tail.filter((_, i) => !(i & 1)), ys = tail.filter((_, i) => i & 1);
+  const box = [Math.min(...xs) / 8 - far, Math.min(...ys) / 8 - far, Math.max(...xs) / 8 + far, Math.max(...ys) / 8 + far];
+  st.box = [Math.min(st.box[0], box[0]), Math.min(st.box[1], box[1]), Math.max(st.box[2], box[2]), Math.max(st.box[3], box[3])];
+  st.tail = tail.slice(-4);
+  st.last = seq;
+  for (const k of tiles) st.tiles.add(k);
+  store.chunk(seq, st.id, pts, [...tiles].map((k) => tileId(WALL, 0, k & 255, k >> 8)));
+  painter.postMessage({ op: 'chunk', sid: st.id, seq, pts, tiles: [...tiles] });
+  return box;
+}
+function finish(st) {
+  if (!st.open) return;
+  const box = addChunk(st, null);
+  st.open = false;
+  store.bounds(st.id, st.box.map(Math.round));
+  spread(st, say(107, 8, (b) => { b.writeUInt32LE(st.id, 1); b.writeUInt32LE(seq, 5); }), box);
+}
+const ack = (s, local, n) => send(s, say(102, 8, (b) => { b.writeUInt16LE(local, 1); b.writeUInt16LE(n, 3); b.writeUInt32LE(seq, 5); }));
+
+function undo(s, id) {
+  store.flush();
+  const q = store.q.own.get(id), st = live.get(id);
+  if (!q || q.user !== s.user || q.hidden || q.first === null || Date.now() - q.last > LIMIT.undoMs) return send(s, say(111, 4, (b) => b.writeUInt32LE(id, 1)));
+  if (st) { finish(st); live.delete(id); }
+  seq++;
+  const { tiles, bad } = store.hide(id, q.first, seq);
+  undos.push({ first: q.first, seq, tiles: new Set(tiles) });
+  if (undos.length > 200) undos.shift();
+  for (const [t, a] of bad) { const k = tileXY(t); fs.rm(`${DATA}/snap/${k.x}_${k.y}_${a}.z`, () => {}); }
+  painter.postMessage({ op: 'undo', seq, plans: tiles.map((t) => store.plan(t)) });
+  const b = say(109, 8, (d) => { d.writeUInt32LE(id, 1); d.writeUInt32LE(seq, 5); });
+  for (const c of sessions) { c.known.delete(id); if (c.ready) send(c, b); }
+}
+
+// ---------- приём ----------
+/** Ведро с жетонами, запас на 3 секунды. Можно уйти в долг, тогда следующее сообщение ждёт */
+function spend(s, key, n) {
+  const now = Date.now(), rate = LIMIT[key], q = s.bucket[key] || (s.bucket[key] = { v: rate * 3, t: now });
+  q.v = Math.min(rate * 3, q.v + (now - q.t) / 1000 * rate) - n; q.t = now;
+  if (q.v < 0) s.wait = Math.max(s.wait, now - q.v / rate * 1000);
+}
+function drain(s) {
+  while (s.queue.length && !s.dead) {
+    const left = s.wait - Date.now();
+    if (left > 0) {
+      if (!s.timer) s.timer = setTimeout(() => { s.timer = null; drain(s); }, left + 5);
+      if (s.queue.length > 100 && !s.ws.isPaused) s.ws.pause();
+      return;
+    }
+    onMessage(s, s.queue.shift());
+  }
+  if (s.ws.isPaused) s.ws.resume();
+}
+
 function onMessage(s, b) {
-  if (s.dead) return;
   s.seen = Date.now();
   if (!b.length) return;
-  const post = (m) => s.worker.postMessage({ id: s.id, ...m });
+  if (b[0] !== 1 && b[0] !== 5 && !s.ready) return reject(s, 'no hello');
   switch (b[0]) {
-    case 1:
-      if (b[1] !== 1) return reject(s, 'Обновите страницу / Please reload');
-      if (s.ready) return;
+    case 1: {
+      if (b[1] !== PROTO) return reject(s, 'reload');
+      if (s.ready || b.length !== 18) return reject(s, 'bad hello');
+      let token = Buffer.from(b.subarray(2, 18)), hash = crypto.createHash('sha256').update(token).digest(), u = store.user(hash);
+      if (token.every((v) => v === 0)) {
+        const n = (newTokens.get(s.ip) || 0) + 1;
+        if (n > LIMIT.newPerHour) return reject(s, 'busy');
+        newTokens.set(s.ip, n);
+        token = crypto.randomBytes(16); hash = crypto.createHash('sha256').update(token).digest();
+      }
+      s.token = token; s.hash = hash; s.user = u ? u.id : 0; s.ban = !!(u && u.ban); // человек попадает в базу с первым мазком
+      if (u) store.seen(u.id);
       s.ready = true;
-      post({ op: 'open' });
-      s.ws.send(Buffer.concat([Buffer.from([101]), Buffer.from(s.id)]));
-      return;
+      return welcome(s);
+    }
     case 2: {
-      if (!s.ready || b.length !== 14) return reject(s, 'bad begin');
-      if (s.stroke) return reject(s, 'stroke is open');
-      const tool = b[3], paint = b[4], radius = b.readUInt16LE(8);
-      if (!((tool === 0 && paint === 0) || (tool === 1 && (paint === 1 || paint === 2)))) return reject(s, 'bad tool');
-      if (radius < LIMIT.radiusMin || radius > LIMIT.radiusMax) return reject(s, 'bad size');
-      s.stroke = { id: b.readUInt16LE(1), last: null, n: 0 };
-      post({ op: 'begin', s: { tool, paint, rgb: (b[5] << 16) | (b[6] << 8) | b[7], radius, seed: b.readUInt32LE(10) } });
-      return;
+      const p = b.length === 2 + 1 + SIZE ? stroke(b, 3) : null, local = b.length > 2 ? b.readUInt16LE(1) : 0;
+      if (!p) return reject(s, 'bad stroke');
+      if (s.ban) return reject(s, 'ban');
+      if (s.strokes.size >= LIMIT.open || s.strokes.has(local)) return reject(s, 'too many strokes');
+      if (p.tool === 5) spend(s, 'splat', 1);
+      if (!s.user) s.user = store.addUser(s.hash);
+      const id = ++strokeId, begin = Buffer.alloc(5 + SIZE);
+      begin[0] = 105; begin.writeUInt32LE(id, 1); b.copy(begin, 5, 3);
+      const st = { id, s: p, by: s, open: true, begin, log: [], tail: [], tiles: new Set(), box: [Infinity, Infinity, -Infinity, -Infinity], n: 0, last: 0 };
+      s.strokes.set(local, st); live.set(id, st);
+      store.begin(id, s.user, p);
+      painter.postMessage({ op: 'begin', sid: id, s: p });
+      return send(s, say(108, 6, (d) => { d.writeUInt16LE(local, 1); d.writeUInt32LE(id, 3); }));
     }
     case 3: {
-      const st = s.stroke;
-      if (!st || b.length < 14 || b.readUInt16LE(1) !== st.id) return reject(s, 'bad chunk');
       const n = b[5];
-      if (n < 1 || n > LIMIT.points || b.length !== 14 + (n - 1) * 4) return reject(s, 'bad chunk');
-      if (!take(s, 'chunk', LIMIT.chunksPerSec, 1) || !take(s, 'point', LIMIT.pointsPerSec, n)) return reject(s, 'too fast');
-      let path = 0, holds = 0;
-      const pts = new Array(n * 2);
-      let x = b.readInt32LE(6), y = b.readInt32LE(10);
+      if (b.length < 14 || n < 1 || n > LIMIT.points || b.length !== 14 + (n - 1) * 4) return reject(s, 'bad chunk');
+      const local = b.readUInt16LE(1), st = s.strokes.get(local);
+      if (!st) return reject(s, 'no stroke');
+      if ((st.n += n) > LIMIT.pointsPerStroke || (st.s.tool >= 5 && st.n > 1)) return reject(s, 'stroke too long');
+      const pts = new Array(n * 2), r = st.s.radius / 8;
+      let x = b.readInt32LE(6), y = b.readInt32LE(10), way = 0, holds = 0, prev = st.tail.slice(-2);
       for (let i = 0; i < n; i++) {
         if (i) { x += b.readInt16LE(10 + i * 4); y += b.readInt16LE(12 + i * 4); }
-        // за край плитки рисовать можно, но рядом и без прыжков
-        x = Math.max(-LIMIT.margin, Math.min(2048 + LIMIT.margin, x)); y = Math.max(-LIMIT.margin, Math.min(2048 + LIMIT.margin, y));
-        const d = st.last ? Math.hypot(x - st.last[0], y - st.last[1]) : 0;
+        if (x < -LIMIT.margin || y < -LIMIT.margin || x > W * 8 + LIMIT.margin || y > H * 8 + LIMIT.margin) return reject(s, 'off the wall');
+        const d = prev.length ? Math.hypot(x - prev[0], y - prev[1]) : 0;
         if (d > LIMIT.step) return reject(s, 'jump');
-        path += d / 8; holds += d === 0;
-        st.last = [x, y]; pts[i * 2] = x; pts[i * 2 + 1] = y;
+        way += d / 8; holds += d === 0; prev = [x, y]; pts[i * 2] = x; pts[i * 2 + 1] = y;
       }
-      if (!take(s, 'path', LIMIT.pathPerSec, path) || !take(s, 'hold', LIMIT.holdsPerSec, holds)) return reject(s, 'too fast');
-      if ((st.n += n) > LIMIT.pointsPerStroke) return reject(s, 'stroke too long');
-      post({ op: 'points', pts });
-      return changed(s, b.readUInt16LE(3), st.id);
+      spend(s, 'chunk', 1); spend(s, 'point', n); spend(s, 'hold', holds); spend(s, 'area', way * (r + 16));
+      s.pos = [Math.max(0, Math.min(W, x / 8)), Math.max(0, Math.min(H, y / 8))]; s.painted = Date.now();
+      if (st.open === false) return ack(s, local, b.readUInt16LE(3)); // уже отменён
+      const box = addChunk(st, pts), msg = Buffer.alloc(b.length + 4);
+      msg[0] = 106; msg.writeUInt32LE(st.id, 1); msg.writeUInt32LE(seq, 5); b.copy(msg, 9, 5);
+      spread(st, msg, box);
+      return ack(s, local, b.readUInt16LE(3));
     }
     case 4: {
-      if (!s.stroke || b.length !== 5 || b.readUInt16LE(1) !== s.stroke.id) return reject(s, 'bad end');
-      post({ op: 'end' });
-      changed(s, b.readUInt16LE(3), s.stroke.id);
-      s.stroke = null;
-      return;
+      const local = b.length === 5 ? b.readUInt16LE(1) : -1, st = s.strokes.get(local);
+      if (!st || !st.n) return reject(s, 'bad end');
+      s.strokes.delete(local);
+      finish(st);
+      return ack(s, local, b.readUInt16LE(3));
     }
     case 5:
       if (b.length < 1500 && s.reports++ < 300) {
-        try { log({ ev: 'client', id: s.id.slice(0, 6), cc: s.cc, renderMs: s.renderMs, d: JSON.parse(b.subarray(1).toString()) }); } catch { /* мусор не пишем */ }
+        try { log({ ev: 'client', id: s.id, cc: s.cc, d: JSON.parse(b.subarray(1).toString()) }); } catch { /* мусор не пишем */ }
       }
       return;
-    case 6:
-      if (!s.ready || s.stroke || !take(s, 'clear', 2, 1)) return;
-      post({ op: 'clear' });
-      s.seq++;
-      clearTimeout(s.timer); s.timer = null;
+    case 6: {
+      if (b.length !== 10 || b[9] >= LODS) return reject(s, 'bad view');
+      s.view = [b.readUInt16LE(1) - T, b.readUInt16LE(3) - T, b.readUInt16LE(5) + T, b.readUInt16LE(7) + T]; // запас в одну плитку
+      s.far = b[9] > 2; // издалека хватает обновлений мелких плиток
+      for (const st of live.values()) if (st.by !== s && !s.known.has(st.id) && st.log.length && sees(s, st.box)) whole(s, st);
       return;
+    }
+    case 7: {
+      const n = b[1];
+      if (n < 1 || n > LIMIT.open || b.length !== 2 + n * 4) return reject(s, 'bad undo');
+      spend(s, 'undo', 1);
+      for (let i = 0; i < n; i++) undo(s, b.readUInt32LE(2 + i * 4));
+      return;
+    }
     default: return reject(s, 'bad message');
   }
 }
 
+// ---------- сеть ----------
+const TILE = new RegExp(`^/wall/tiles/${WALL}/([0-${LODS - 1}])/(\\d+_\\d+_\\d+)_([cm])\\.webp$`);
 const server = http.createServer((req, res) => {
-  const m = /^\/wall\/tiles\/([0-9a-f]{32})\/0\/0_0_(\d+)_([cm])\.webp$/.exec(req.url);
-  const t = m && sessions.get(m[1])?.tiles.find((q) => q.v === +m[2]);
-  if (t) {
-    res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Length': t[m[3]].length });
-    return res.end(t[m[3]]);
+  const m = TILE.exec(req.url);
+  if (m) {
+    return fs.readFile(`${DATA}/tiles/${WALL}/${m[1]}/${m[2]}_${m[3]}.webp`, (e, d) => {
+      if (e) { res.writeHead(404, { 'Cache-Control': 'no-store' }); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Length': d.length });
+      res.end(d);
+    });
   }
   res.writeHead(req.url === '/wall/health' ? 200 : 404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
   res.end(req.url === '/wall/health' ? `ok ${sessions.size}` : 'not found');
@@ -159,23 +322,68 @@ const server = http.createServer((req, res) => {
 
 const wss = new WebSocketServer({ server, path: '/wall/ws', maxPayload: 2048 });
 wss.on('connection', (ws, req) => {
-  const ip = req.headers['x-real-ip'] || req.socket.remoteAddress;
-  const mine = perIp.get(ip) || 0;
-  if (sessions.size >= LIMIT.sessions || mine >= LIMIT.perIp) return ws.close(1013, 'busy');
+  const ip = req.headers['x-real-ip'] || req.socket.remoteAddress, mine = perIp.get(ip) || 0;
+  if (closing || sessions.size >= LIMIT.sessions || mine >= LIMIT.perIp) return ws.close(1013, 'busy');
   perIp.set(ip, mine + 1);
-  const now = Date.now();
-  const s = { id: crypto.randomBytes(16).toString('hex'), ws, worker: workers[next++ % workers.length], ready: false, stroke: null, seq: 0,
-    tiles: [], timer: null, published: 0, bucket: {}, seen: now, reports: 0, renderMs: 0, cc: req.headers['x-country-code'] || '' };
-  sessions.set(s.id, s);
-  ws.on('message', (d, bin) => { if (bin) onMessage(s, d); });
+  const s = { id: crypto.randomBytes(3).toString('hex'), ws, ip, cc: req.headers['x-country-code'] || '', token: null, hash: null, user: 0, ban: false, ready: false, dead: false,
+    view: null, far: true, known: new Set(), strokes: new Map(), queue: [], wait: 0, timer: null, bucket: {}, seen: Date.now(), alive: true, reports: 0, pos: null, painted: 0, around: 0 };
+  sessions.add(s);
+  ws.on('message', (d, bin) => { if (bin && !s.dead) { s.queue.push(d); drain(s); } });
+  ws.on('pong', () => { s.alive = true; });
   ws.on('error', () => {});
   ws.on('close', () => {
     clearTimeout(s.timer);
-    sessions.delete(s.id);
-    s.worker.postMessage({ op: 'close', id: s.id });
+    s.dead = true;
+    sessions.delete(s);
+    for (const st of s.strokes.values()) { if (st.n) finish(st); else { live.delete(st.id); st.open = false; } st.by = null; }
+    for (const st of live.values()) if (st.by === s) st.by = null;
     const n = perIp.get(ip) - 1;
     if (n > 0) perIp.set(ip, n); else perIp.delete(ip);
   });
 });
-setInterval(() => { for (const s of sessions.values()) if (Date.now() - s.seen > LIMIT.idleMs) s.ws.close(1000, 'idle'); }, 30e3).unref();
-server.listen(PORT, HOST, () => log({ ev: 'start', port: PORT }));
+
+// ---------- по часам ----------
+const stat = { files: 0, kb: 0, encodeMs: 0, busyMs: 0 };
+setInterval(() => { try { store.flush(); } catch (e) { fatal(e); } }, FLUSH_MS);
+setInterval(() => { // где рисуют другие
+  const now = Date.now(), on = [...sessions].filter((s) => s.pos && now - s.painted < 1500);
+  for (const s of sessions) {
+    if (!s.ready) continue;
+    const list = on.filter((o) => o !== s).slice(0, 60);
+    if (list.length || s.around) send(s, say(110, 1 + list.length * 4, (b) => { b[1] = list.length; list.forEach((o, i) => { b.writeUInt16LE(Math.round(o.pos[0]), 2 + i * 4); b.writeUInt16LE(Math.round(o.pos[1]), 4 + i * 4); }); }));
+    s.around = list.length;
+  }
+}, 400);
+setInterval(() => { // мёртвые подключения
+  for (const s of sessions) { if (!s.alive) { s.ws.terminate(); continue; } s.alive = false; s.ws.ping(); }
+}, 30e3);
+setInterval(() => newTokens.clear(), 3600e3);
+setInterval(() => {
+  if (stat.files) log({ ev: 'tiles', files: stat.files, mb: +(stat.kb / 1e3).toFixed(1), paintMs: Math.round(stat.busyMs), slowestMs: stat.encodeMs, people: sessions.size, live: live.size, seq });
+  Object.assign(stat, { files: 0, kb: 0, encodeMs: 0, busyMs: 0 });
+}, 60e3);
+/** Убрать старые версии плиток и лишние снимки, на которые уже никто не смотрит */
+function sweep(first) {
+  const now = Date.now(), used = new Set(cur.flatMap((row, l) => row.map((t, i) => `${l}/${i % NX[l]}_${Math.floor(i / NX[l])}_${t.v}`)));
+  if (first) for (const l of NX.keys()) for (const f of fs.readdirSync(`${DATA}/tiles/${WALL}/${l}`)) { const k = `${l}/${f.replace(/_[cm]\.webp(\.tmp)?$/, '')}`; if (!used.has(k)) stale.set(k, now); }
+  for (const [k, t] of stale) {
+    if (now - t < KEEP_MS) continue;
+    stale.delete(k);
+    if (!used.has(k)) for (const c of 'cm') fs.rm(`${DATA}/tiles/${WALL}/${k}_${c}.webp`, { force: true }, () => {});
+  }
+  for (const c of store.oldCheckpoints(now - KEEP_MS)) { const q = tileXY(c.tile); fs.rm(`${DATA}/snap/${q.x}_${q.y}_${c.seq}.z`, { force: true }, () => {}); }
+}
+sweep(true);
+setInterval(sweep, Math.min(KEEP_MS, 600e3));
+
+function stop() { // мазки, начатые в этот миг, заканчиваем: журнал остаётся целым
+  if (closing) return;
+  closing = true;
+  for (const st of [...live.values()]) if (st.open && st.n) finish(st);
+  store.close();
+  log({ ev: 'stop', seq });
+  process.exit(0);
+}
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+process.on('uncaughtException', fatal);

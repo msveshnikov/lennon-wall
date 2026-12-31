@@ -49,21 +49,26 @@ function createRenderer(sharedDir, wasmFile) {
     newCanvas: (tx, ty, nx, ny) => x.canvas_new(tx, ty, nx, ny),
     free: (t) => x.canvas_free(t),
     clear: (t) => x.canvas_clear(t),
-    begin(t, s) {
+    begin(t, s, sid = 0) {
       const b = bytes(x.buf_ptr(), 64), q = s.sten || {};
       [s.tool, s.variant ?? s.seed & 3, s.paint, s.rgb, s.radius, s.seed, s.angle || 0, s.mirror ? 1 : 0, q.id || 0, q.x || 0, q.y || 0, q.angle || 0, q.size || 0]
         .forEach((v, i) => b.writeInt32LE(v | 0, i * 4));
-      x.stroke_begin(t);
+      x.stroke_begin(t, sid);
     },
-    /** pts: плоский массив x, y в 1/8 px стены */
-    points(t, pts) {
+    /** pts: плоский массив x, y в 1/8 px стены. draw = false: только продвинуть путь, не рисуя */
+    points(t, pts, sid = 0, draw = true) {
       const b = bytes(x.buf_ptr(), 65536);
       for (let i = 0; i < pts.length; i++) b.writeInt32LE(pts[i], i * 4);
-      return x.stroke_points(t, pts.length >> 1);
+      return x.stroke_points(t, sid, pts.length >> 1, draw ? 1 : 0);
     },
-    end: (t) => x.stroke_end(t),
-    webp(t, which, tile = 0) { const n = x.tile_webp(t, tile, which); return Buffer.from(bytes(x.out_ptr(), n)); },
-    raw(t, which, tile = 0) { const p = x.tile_ptr(t, tile, which); return Buffer.from(bytes(p, 256 * 256 * 4)); },
+    end: (t, sid = 0, draw = true) => x.stroke_end(t, sid, draw ? 1 : 0),
+    /** Память плитки 256x256 RGBA. Ссылка живёт до следующего выделения памяти */
+    mem(t, which, tile) { return bytes(x.tile_ptr(t, tile, which), 256 * 256 * 4); },
+    raw(t, which, tile = 0) { return Buffer.from(this.mem(t, which, tile)); },
+    /** Готовая плитка с полями: хэш; содержимое по packed() */
+    pack: (t, tx, ty) => x.tile_pack(t, tx, ty),
+    packed() { return Buffer.from(bytes(x.out_ptr(), 264 * 264 * 4 * 2)); },
+    down: (src, tx, ty, dst) => x.tile_down(src, tx, ty, dst),
   };
 }
 module.exports = { createRenderer };

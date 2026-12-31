@@ -2,7 +2,11 @@
 //! Парные файлы клиента: client/shaders/dab.gdshader (отпечаток), client/scripts/stroke_path.gd (путь).
 //! Менять только вместе.
 
+use std::collections::BTreeMap;
+
 const TILE: usize = 256;
+const GUT: usize = 4; // поля готовой плитки
+const PACK: usize = TILE + 2 * GUT;
 const ATLAS_W: usize = 2048;
 const ATLAS_H: usize = 1536;
 const CFG_LEN: usize = 51;
@@ -109,7 +113,13 @@ struct Canvas {
     nx: i32,
     ny: i32,
     tiles: Vec<Tile>,
-    stroke: Option<Stroke>,
+    open: BTreeMap<u32, Open>,
+}
+
+/// Начатый мазок и его отпечатки, которые ещё не положены
+struct Open {
+    stroke: Stroke,
+    dabs: Vec<Dab>,
 }
 
 struct State {
@@ -539,15 +549,13 @@ impl Stroke {
     }
 }
 
-fn run(id: usize, f: impl FnOnce(&Cfg, &mut Stroke, &mut Vec<Dab>)) -> u32 {
-    let s = st();
-    let Some(Some(cv)) = s.canvases.get_mut(id) else { return 0 };
-    let Some(mut stroke) = cv.stroke.take() else { return 0 };
-    let mut dabs = Vec::new();
-    f(&s.cfg, &mut stroke, &mut dabs);
+/// Отпечатки мазка ложатся на плитки участка
+fn put(s: &mut State, id: usize, sid: u32) {
+    let Some(Some(cv)) = s.canvases.get_mut(id) else { return };
+    let Some(o) = cv.open.get_mut(&sid) else { return };
     let n = TILE as f32;
-    for d in &dabs {
-        let e = extent(&s.cfg, &stroke, d);
+    for d in &o.dabs {
+        let e = extent(&s.cfg, &o.stroke, d);
         let x0 = (((d.x - e.0) / n).floor() as i32 - cv.tx).max(0);
         let x1 = (((d.x + e.0) / n).floor() as i32 - cv.tx).min(cv.nx - 1);
         let y0 = (((d.y - e.1) / n).floor() as i32 - cv.ty).max(0);
@@ -555,12 +563,26 @@ fn run(id: usize, f: impl FnOnce(&Cfg, &mut Stroke, &mut Vec<Dab>)) -> u32 {
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let t = &mut cv.tiles[(y * cv.nx + x) as usize];
-                draw_dab(&s.cfg, &s.atlas, t, (cv.tx + x) * TILE as i32, (cv.ty + y) * TILE as i32, &stroke, d);
+                draw_dab(&s.cfg, &s.atlas, t, (cv.tx + x) * TILE as i32, (cv.ty + y) * TILE as i32, &o.stroke, d);
             }
         }
     }
-    cv.stroke = Some(stroke);
-    dabs.len() as u32
+    o.dabs.clear();
+}
+
+/// Продвинуть мазок. draw = 0: только путь, краска не ложится (восстановление мазка, начало которого уже есть в снимке)
+fn run(id: usize, sid: u32, draw: u32, f: impl FnOnce(&Cfg, &mut Stroke, &mut Vec<Dab>)) -> u32 {
+    let s = st();
+    let Some(Some(cv)) = s.canvases.get_mut(id) else { return 0 };
+    let Some(o) = cv.open.get_mut(&sid) else { return 0 };
+    f(&s.cfg, &mut o.stroke, &mut o.dabs);
+    let n = o.dabs.len() as u32;
+    if draw == 0 {
+        o.dabs.clear();
+    } else {
+        put(s, id, sid);
+    }
+    n
 }
 
 // ---- Внешние функции для Node ----
@@ -629,7 +651,7 @@ pub extern "C" fn set_config() {
 #[no_mangle]
 pub extern "C" fn canvas_new(tx: i32, ty: i32, nx: i32, ny: i32) -> u32 {
     let tiles = (0..nx * ny).map(|_| Tile { color: vec![0; TILE * TILE * 4], mat: vec![0; TILE * TILE * 4] }).collect();
-    let c = Some(Canvas { tx, ty, nx, ny, tiles, stroke: None });
+    let c = Some(Canvas { tx, ty, nx, ny, tiles, open: BTreeMap::new() });
     let v = &mut st().canvases;
     if let Some(i) = v.iter().position(|t| t.is_none()) {
         v[i] = c;
@@ -647,7 +669,7 @@ pub extern "C" fn canvas_free(id: u32) {
 #[no_mangle]
 pub extern "C" fn canvas_clear(id: u32) {
     if let Some(Some(c)) = st().canvases.get_mut(id as usize) {
-        c.stroke = None;
+        c.open.clear();
         for t in &mut c.tiles {
             t.color.fill(0);
             t.mat.fill(0);
@@ -658,13 +680,13 @@ pub extern "C" fn canvas_clear(id: u32) {
 /// Мазок, 13 чисел i32 LE в buf: инструмент, вариант, краска, rgb, радиус (1/8 px), seed, угол ладони (1/1024 оборота), зеркало,
 /// трафарет (0 нет), его центр x, y (1/8 px), угол (1/1024 оборота), сторона (px)
 #[no_mangle]
-pub extern "C" fn stroke_begin(id: u32) {
+pub extern "C" fn stroke_begin(id: u32, sid: u32) {
     let s = st();
     let p: Vec<i32> = (0..13).map(|i| i32::from_le_bytes(s.buf[i * 4..i * 4 + 4].try_into().unwrap())).collect();
     let turn = |v: i32| v as f64 * (std::f64::consts::TAU / 1024.0);
     let c = |sh: i32| ((p[3] >> sh) & 255) as f32 / 255.0;
     if let Some(Some(t)) = s.canvases.get_mut(id as usize) {
-        t.stroke = Some(Stroke {
+        let stroke = Stroke {
             tool: p[0] as u32 % 7,
             variant: p[1] as u32 & 3,
             paint: (p[2] as usize).min(4),
@@ -687,59 +709,110 @@ pub extern "C" fn stroke_begin(id: u32) {
             need: 0.0,
             dist: 0.0,
             k: 0,
-        });
+        };
+        t.open.insert(sid, Open { stroke, dabs: Vec::new() });
     }
 }
 
 /// n точек i32 x, i32 y (1/8 px стены) в buf
 #[no_mangle]
-pub extern "C" fn stroke_points(id: u32, n: u32) -> u32 {
+pub extern "C" fn stroke_points(id: u32, sid: u32, n: u32, draw: u32) -> u32 {
     let pts: Vec<(f64, f64)> = {
         let b = &st().buf;
         let rd = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as f64 / 8.0;
         (0..(n as usize).min(4096)).map(|i| (rd(i * 8), rd(i * 8 + 4))).collect()
     };
-    run(id as usize, |cfg, s, out| {
+    run(id as usize, sid, draw, |cfg, s, out| {
         for (x, y) in pts {
             s.point(cfg, x, y, out);
         }
     })
 }
 #[no_mangle]
-pub extern "C" fn stroke_end(id: u32) -> u32 {
-    let n = run(id as usize, |cfg, s, out| s.end(cfg, out));
+pub extern "C" fn stroke_end(id: u32, sid: u32, draw: u32) -> u32 {
+    let n = run(id as usize, sid, draw, |cfg, s, out| s.end(cfg, out));
     if let Some(Some(t)) = st().canvases.get_mut(id as usize) {
-        t.stroke = None;
+        t.open.remove(&sid);
     }
     n
 }
 
-/// tile: номер внутри участка; which: 0 цвет, 1 материал. Возвращает длину WebP без потерь, данные по out_ptr()
+/// Память плитки, RGBA 256x256: и читать, и заполнять из снимка. which: 0 цвет, 1 материал
 #[no_mangle]
-pub extern "C" fn tile_webp(id: u32, tile: u32, which: u32) -> u32 {
+pub extern "C" fn tile_ptr(id: u32, tile: u32, which: u32) -> *mut u8 {
+    match st().canvases.get_mut(id as usize) {
+        Some(Some(c)) if (tile as usize) < c.tiles.len() => {
+            let t = &mut c.tiles[tile as usize];
+            if which == 0 { t.color.as_mut_ptr() } else { t.mat.as_mut_ptr() }
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Готовая плитка с полями от соседей, 264x264: сначала цвет, потом материал, по out_ptr().
+/// Возвращает отпечаток содержимого: не изменился, значит публиковать нечего
+#[no_mangle]
+pub extern "C" fn tile_pack(id: u32, x: i32, y: i32) -> u64 {
     let s = st();
     let Some(Some(c)) = s.canvases.get(id as usize) else { return 0 };
-    let Some(t) = c.tiles.get(tile as usize) else { return 0 };
-    let data = if which == 0 { &t.color } else { &t.mat };
+    let plane = PACK * PACK * 4;
     s.out.clear();
-    let enc = image_webp::WebPEncoder::new(&mut s.out);
-    if enc.encode(data, TILE as u32, TILE as u32, image_webp::ColorType::Rgba8).is_err() {
-        return 0;
+    s.out.resize(plane * 2, 0); // за краем стены поля пустые
+    let t = TILE as i32;
+    let g = GUT as i32;
+    for (dy, y0, y1) in [(-1, t - g, t), (0, 0, t), (1, 0, g)] {
+        for (dx, x0, x1) in [(-1, t - g, t), (0, 0, t), (1, 0, g)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx >= c.nx || ny >= c.ny {
+                continue;
+            }
+            let src = &c.tiles[(ny * c.nx + nx) as usize];
+            let w = (x1 - x0) as usize * 4;
+            for yy in y0..y1 {
+                let from = (yy as usize * TILE + x0 as usize) * 4;
+                let to = ((yy + dy * t + g) as usize * PACK + (x0 + dx * t + g) as usize) * 4;
+                s.out[to..to + w].copy_from_slice(&src.color[from..from + w]);
+                s.out[plane + to..plane + to + w].copy_from_slice(&src.mat[from..from + w]);
+            }
+        }
     }
-    s.out.len() as u32
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.out.chunks_exact(8) {
+        h = (h ^ u64::from_le_bytes(b.try_into().unwrap())).wrapping_mul(0x100000001b3);
+        h ^= h >> 29;
+    }
+    h
+}
+
+/// Плитка (x, y) участка src уменьшается вдвое в свою четверть плитки участка dst. Так же считает client/shaders/down.gdshader
+#[no_mangle]
+pub extern "C" fn tile_down(src: u32, x: i32, y: i32, dst: u32) {
+    let v = &mut st().canvases;
+    let Some(Some(a)) = v.get_mut(src as usize) else { return };
+    let i = (y * a.nx + x) as usize;
+    let t = Tile { color: std::mem::take(&mut a.tiles[i].color), mat: std::mem::take(&mut a.tiles[i].mat) };
+    if let Some(Some(b)) = v.get_mut(dst as usize) {
+        let q = &mut b.tiles[((y >> 1) * b.nx + (x >> 1)) as usize];
+        let half = TILE / 2;
+        let (ox, oy) = ((x & 1) as usize * half, (y & 1) as usize * half);
+        for (from, to) in [(&t.color, &mut q.color), (&t.mat, &mut q.mat)] {
+            for yy in 0..half {
+                for xx in 0..half {
+                    let p = (yy * 2 * TILE + xx * 2) * 4;
+                    let o = ((oy + yy) * TILE + ox + xx) * 4;
+                    for k in 0..4 {
+                        let sum = from[p + k] as u32 + from[p + 4 + k] as u32 + from[p + TILE * 4 + k] as u32 + from[p + TILE * 4 + 4 + k] as u32;
+                        to[o + k] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(Some(a)) = v.get_mut(src as usize) {
+        a.tiles[i] = t;
+    }
 }
 #[no_mangle]
 pub extern "C" fn out_ptr() -> *const u8 {
     st().out.as_ptr()
-}
-/// Сырые RGBA для тестов
-#[no_mangle]
-pub extern "C" fn tile_ptr(id: u32, tile: u32, which: u32) -> *const u8 {
-    match st().canvases.get(id as usize) {
-        Some(Some(c)) if (tile as usize) < c.tiles.len() => {
-            let t = &c.tiles[tile as usize];
-            if which == 0 { t.color.as_ptr() } else { t.mat.as_ptr() }
-        }
-        _ => std::ptr::null(),
-    }
 }
