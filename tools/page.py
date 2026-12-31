@@ -4,9 +4,9 @@ import json, re, sys
 URL = "https://maxims.top/wall/"
 TITLE = "Стена Леннона: рисуй граффити онлайн | Lennon Wall"
 NAME = "Стена Леннона"
-SHORT = "Бери баллончик, кисть, валик или ведро краски и рисуй на пражской стене Леннона прямо в браузере."
+SHORT = "Бери баллончик, кисть, валик или ведро краски и рисуй на пражской стене Леннона прямо в браузере. Одна стена на всех."
 DESC = SHORT + " Трафареты, 24 цвета, отпечатки ладоней. Бесплатно и без регистрации, с телефона и компьютера."
-EN = "Lennon Wall Prague online: grab a spray can, brush, roller or a bucket of paint and draw graffiti on the wall right in your browser. Free, no sign-up, phone and desktop."
+EN = "Lennon Wall Prague online: grab a spray can, brush, roller or a bucket of paint and draw graffiti right in your browser on one wall shared by everyone. Free, no sign-up, phone and desktop."
 LD = {"@context": "https://schema.org", "@type": "WebApplication", "name": NAME, "alternateName": ["Lennon Wall", "Lennonova zeď"], "url": URL, "image": URL + "cover.jpg",
       "description": DESC, "applicationCategory": "GameApplication", "operatingSystem": "Web", "browserRequirements": "WebGL 2", "inLanguage": ["ru", "en"],
       "isAccessibleForFree": True, "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"}}

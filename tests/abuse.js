@@ -1,20 +1,30 @@
-// Мусор и спешка: сервер должен отказать и жить дальше. node tests/abuse.js ws://127.0.0.1:8197/wall/ws
-const WebSocket = require('../server/node_modules/ws'), url = process.argv[2];
-const go = (name, f) => new Promise((ok) => { const w = new WebSocket(url); const t = setTimeout(() => { console.log(name, '-> соединение живо'); w.close(); ok(); }, 2500);
-  w.on('open', () => f(w)); w.on('error', () => {}); w.on('close', (c, r) => { clearTimeout(t); console.log(name, '->', c, r.toString()); ok(); }); });
-const hello = (w) => w.send(Buffer.from([1, 1]));
-const begin = (w, tool = 0, paint = 0, rad = 400) => { const b = Buffer.alloc(14); b[0] = 2; b[3] = tool; b[4] = paint; b.writeUInt16LE(rad, 8); w.send(b); };
-const chunk = (w, n, dx = 0) => { const b = Buffer.alloc(14 + (n - 1) * 4); b[0] = 3; b[5] = n; for (let i = 1; i < n; i++) b.writeInt16LE(i & 1 ? dx : -dx, 10 + i * 4); w.send(b); };
+'use strict';
+// Мусор и спешка: сервер должен отказать или притормозить и жить дальше. node tests/abuse.js <порт>, на временном сервере, не на живом
+const { Bot } = require('./bot.js'), PORT = +process.argv[2], wait = (ms) => new Promise((r) => setTimeout(r, ms)); let bad = 0;
+const S = (o = {}) => ({ tool: 0, paint: 0, rgb: 0xff0000, radius: 272, seed: 5, ...o }), P = [66400, 8000, 66480, 8080];
+const raw = (...a) => Buffer.from(a);
+const go = async (name, want, f, ms = 500) => { const b = new Bot(PORT); await b.ready; await f(b); await wait(ms); const got = b.closed || 'живо', ok = want.test(got); if (!ok) bad++; console.log(ok ? '  да ' : '  НЕТ', name, '->', got); b.ws.terminate(); };
 (async () => {
-  await go('мусор', (w) => w.send(Buffer.from([99, 1, 2])));
-  await go('без hello', (w) => begin(w));
-  await go('огромная кисть', (w) => { hello(w); begin(w, 1, 1, 60000); });
-  await go('чужой инструмент', (w) => { hello(w); begin(w, 7, 1); });
-  await go('слишком большое', (w) => w.send(Buffer.alloc(9000)));
-  await go('короткий chunk', (w) => { hello(w); begin(w); w.send(Buffer.from([3, 0, 0, 0, 0, 64])); });
-  await go('поток точек', (w) => { hello(w); begin(w); for (let i = 0; i < 300; i++) chunk(w, 64, 800); });
-  await go('стояние', (w) => { hello(w); begin(w); for (let i = 0; i < 30; i++) chunk(w, 10); });
-  await go('пустые', (w) => { for (let i = 0; i < 100; i++) w.send(Buffer.alloc(0)); w.send('text'); });
-  await go('обычный', (w) => { hello(w); begin(w); chunk(w, 5, 40); });
-  process.exit(0);
+  await go('неизвестное сообщение', /bad message/, (b) => b.ws.send(raw(99, 1)));
+  await go('второе приветствие', /bad hello/, (b) => b.ws.send(Buffer.concat([raw(1, 2), Buffer.alloc(16)])));
+  await go('старая версия', /reload/, (b) => b.ws.send(raw(1, 1)));
+  await go('огромная кисть', /bad stroke/, (b) => b.begin(S({ tool: 1, paint: 1, radius: 60000 })));
+  await go('нет такого инструмента', /bad stroke/, (b) => b.begin(S({ tool: 7 })));
+  await go('чужая краска', /bad stroke/, (b) => b.begin(S({ tool: 0, paint: 2 })));
+  await go('трафарет за стеной', /bad stroke/, (b) => b.begin(S({ sten: { id: 1, x: -900, y: 0, angle: 0, size: 300 } })));
+  await go('трафарет номер 9', /bad stroke/, (b) => b.begin(S({ sten: { id: 9, x: 900, y: 0, angle: 0, size: 300 } })));
+  await go('ладонь через трафарет', /bad stroke/, (b) => b.begin(S({ tool: 6, paint: 1, radius: 368, sten: { id: 1, x: 900, y: 0, angle: 0, size: 300 } })));
+  await go('порция без мазка', /no stroke/, (b) => b.chunk(7, 0, P));
+  await go('короткая порция', /bad chunk/, (b) => { b.begin(S()); b.ws.send(raw(3, 1, 0, 0, 0, 64)); });
+  await go('мимо стены', /off the wall/, (b) => b.chunk(b.begin(S()), 0, [900000, 0]));
+  await go('клякса из двух точек', /too long/, (b) => b.chunk(b.begin(S({ tool: 5, paint: 1, radius: 1600 })), 0, P));
+  await go('13 мазков сразу', /too many/, (b) => { for (let i = 0; i < 13; i++) b.begin(S()); });
+  await go('слишком большое сообщение', /closed/, (b) => b.ws.send(Buffer.alloc(9000)));
+  await go('плохой вид', /bad view/, (b) => b.view(0, 0, 5, 5, 9));
+  await go('чужая отмена', /живо/, (b) => b.undo([1, 2, 3]));
+  let seen = 0; const t0 = Date.now();
+  await go('поток порций', /живо/, (b) => { const l = b.begin(S({ radius: 880 })); for (let i = 0; i < 900; i++) b.chunk(l, i, [66400, 8000, 66400 + 4000, 8000, 66400, 8000 + (i % 9)]); return wait(3000).then(() => { seen = b.acks; }); });
+  const rate = seen / ((Date.now() - t0 - 500) / 1000); const ok = rate < 160; if (!ok) bad++; console.log(ok ? '  да ' : '  НЕТ', `принято за 3 с: ${seen} из 900, остальное ждёт очереди`);
+  await go('обычный мазок', /живо/, async (b) => { const l = b.begin(S()); b.chunk(l, 0, P); b.end(l, 1); await wait(400); if (b.acks !== 2) { bad++; console.log('  НЕТ подтверждений', b.acks); } });
+  console.log(bad ? 'ИТОГ: ОШИБКИ ' + bad : 'ИТОГ: верно'); process.exit(bad ? 1 : 0);
 })();

@@ -269,7 +269,8 @@ func _fail(t: Tile) -> void:
 
 func _decode() -> void:
 	var t0 := Time.get_ticks_usec()
-	while not _arrived.is_empty() and Time.get_ticks_usec() - t0 < 5000:
+	var limit := 5000 if _open <= 0 else 1000   # под пальцем плавность важнее свежих картинок
+	while not _arrived.is_empty() and Time.get_ticks_usec() - t0 < limit:
 		var a: Array = _arrived.pop_front()
 		var t: Tile = a[0]
 		if not t.busy:
