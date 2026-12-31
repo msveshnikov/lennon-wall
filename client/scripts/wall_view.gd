@@ -95,6 +95,8 @@ func _clamp() -> void:
 		else:
 			c[i] = clampf(c[i], minf(lim, WALL[i] * 0.5), maxf(WALL[i] - lim, WALL[i] * 0.5))
 	center = c + off
+	# Глаза всегда выше мостовой, иначе камни закроют стену снизу. Нижний край стены при этом остаётся доступен
+	center.y = maxf(center.y, clampf((inset.end.y - screen.y * 0.5) / ppm * 0.6, 0.04, 0.6))
 	_moved = true
 
 func distance() -> float:
