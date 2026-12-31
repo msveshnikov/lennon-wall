@@ -49,11 +49,11 @@ CURTAIN = f'''<!-- curtain --><style>
 #curtain-line {{ width: min(300px, 70vw); height: 6px; border-radius: 3px; background: #0003; overflow: hidden; }}
 #curtain-bar {{ width: 100%; height: 100%; background: #b3202a; transform: scaleX(0); transform-origin: left; }}
 #status-progress {{ opacity: 0; }}
-</style><div id="curtain" role="status"><b>{NAME}</b><div id="curtain-line"><div id="curtain-bar"></div></div><span id="curtain-text"></span></div>
+</style><div id="curtain" role="status"><b id="curtain-name">{NAME}</b><div id="curtain-line"><div id="curtain-bar"></div></div><span id="curtain-text"></span></div>
 <!-- /curtain -->'''
-s = re.sub(r"<!-- curtain -->.*?<!-- /curtain -->\n?|<script src=\"load.js\"[^>]*></script>\n?", "", s, flags=re.S)
+s = re.sub(r"<!-- curtain -->.*?<!-- /curtain -->\n?|<script src=\"(?:load|sound).js\"[^>]*></script>\n?", "", s, flags=re.S)
 s, c1 = re.subn(r'(?=<div id="status">)', lambda m: CURTAIN + "\n", s, count=1)
-s, c2 = re.subn(r'(?=<script src="index.js">)', lambda m: f'<script src="load.js" {tag}></script>\n', s, count=1)
+s, c2 = re.subn(r'(?=<script src="index.js">)', lambda m: f'<script src="load.js" {tag}></script><script src="sound.js" defer></script>\n', s, count=1)
 k = k and c1 and c2
 assert n == 1 and k == 1, "index.html изменился, проверьте tools/page.py"
 open(p, "w", encoding="utf-8").write(s)

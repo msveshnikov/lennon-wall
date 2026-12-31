@@ -5,14 +5,21 @@
   'use strict';
   const NX = [40, 20, 10, 5, 3, 2, 1], NY = [10, 5, 3, 2, 1, 1, 1], PXM = 512, OFF = [];
   NX.reduce((o, nx, l) => { OFF[l] = o; return o + nx * NY[l]; }, 0);
-  const packs = document.currentScript.dataset, ru = /^(ru|uk|be|kk)/.test(navigator.language || ''), phone = matchMedia('(pointer: coarse)').matches;
+  const packs = document.currentScript.dataset, phone = matchMedia('(pointer: coarse)').matches;
   const CAP = phone ? 60e6 : 160e6, IDLE = 3; // сколько держать в памяти сжатыми; сколько файлов качать в фоне сразу
   const $ = (id) => document.getElementById(id);
 
+  // ---------- язык ----------
+  const memo = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* без памяти */ } } };
+  const langs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || ''];
+  let lang = memo.get('wall.lang') || (langs.some((l) => /^(ru|uk|be|kk)/i.test(l)) ? 'ru' : 'en');
+  if (lang !== 'ru') lang = 'en';
+
   // ---------- занавес ----------
-  const TXT = ru ? { load: 'Несу краски', wall: 'Смотрю, что нарисовали люди', offline: 'Нет связи со стеной, подключаюсь' } : { load: 'Bringing the paint', wall: 'Looking at what people painted', offline: 'No connection to the wall, reconnecting' };
+  const TXT = lang === 'ru' ? { load: 'Несу краски', wall: 'Смотрю, что нарисовали люди', offline: 'Нет связи со стеной, подключаюсь' } : { load: 'Bringing the paint', wall: 'Looking at what people painted', offline: 'No connection to the wall, reconnecting' };
   let shown = false, engine = 0, far = 0;
   const say = (k) => { const t = $('curtain-text'); if (t && t.textContent !== TXT[k]) t.textContent = TXT[k]; };
+  $('curtain-name').textContent = lang === 'ru' ? 'Стена Леннона' : 'Lennon Wall';
   say('load');
   (function bar() {
     if (shown) return;
@@ -82,6 +89,10 @@
       bytes(l, x, y, v).then((p) => (p ? decode(p) : null)).catch(() => null).then((out) => api.onTile(l, x, y, v, out));
     },
     show, say,
+    lang: () => lang,
+    setLang(l) { lang = l; memo.set('wall.lang', l); },
+    /** Один раз на браузер: true, если человек здесь впервые */
+    first(k) { const was = memo.get('wall.' + k); memo.set('wall.' + k, '1'); return !was; },
   };
 
   // ---------- наперёд ----------

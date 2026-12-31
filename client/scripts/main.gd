@@ -77,6 +77,11 @@ var autotest: Node
 var look_t := 0.0
 var looked := []               # что сервер знает о нашем экране
 var js_tiles                    # загрузчик страницы, client/web/load.js; занавес тоже его
+var page                        # тот же загрузчик, остаётся после занавеса: язык и память браузера
+var sound                       # client/web/sound.js
+var loud := 0.0                 # громкость предмета, идёт за скоростью руки
+var heard_at := Vector2.ZERO
+var far_hands := {}             # чужие мазки: id -> {n, t, vol, side}
 var placed := false
 var curtain_t := 0.0
 var curtain_n := 0
@@ -109,6 +114,8 @@ func _ready() -> void:
 	net.far_begun.connect(canvas.far_begin)
 	net.far_points.connect(canvas.far_points)
 	net.far_ended.connect(canvas.far_end)
+	net.far_begun.connect(_far_heard)
+	net.far_points.connect(_far_moved)
 	net.undone.connect(canvas.undone)
 	net.undo_refused.connect(canvas.refetch)
 	net.flagged.connect(func(c): ui.hint(ui.t["flag%d" % c], 4.0))
@@ -117,6 +124,12 @@ func _ready() -> void:
 	net.placed.connect(func(): placed = true)
 	if OS.has_feature("web"):
 		js_tiles = JavaScriptBridge.get_interface("wallTiles")
+		page = js_tiles
+		sound = JavaScriptBridge.get_interface("wallSound")
+		if page:
+			ui.lang = str(page.lang())
+		if sound:
+			ui.sound_on = bool(sound.isOn())
 		canvas.use_loader(js_tiles)
 		canvas.hurry = js_tiles != null
 	view.canvas = canvas
@@ -135,8 +148,8 @@ func _ready() -> void:
 	layer.add_child(ui)
 	ui.touch = DisplayServer.is_touchscreen_available()
 	ui.map_tiles = _map_tiles
-	ui.tool_picked.connect(_select_tool)
-	ui.color_picked.connect(func(_c): _set_mode(""))
+	ui.tool_picked.connect(_on_tool)
+	ui.color_picked.connect(_on_color)
 	ui.size_changed.connect(_on_size)
 	ui.option_picked.connect(_on_option)
 	ui.stencil_picked.connect(_on_stencil)
@@ -179,6 +192,18 @@ func radius() -> float:
 		return 30.0 if hand_child else 46.0
 	return sizes[tool_key()]
 
+func _on_tool(i: int) -> void:
+	if i != tool_i:
+		_hit("shake" if WallUI.TOOLS[i] == "spray" else "pick", 0.45, {"marker": 1.5, "chalk": 1.7, "brush": 1.3, "bucket": 0.75}.get(WallUI.TOOLS[i], 1.0))
+	_select_tool(i)
+
+var _lid_ms := 0
+func _on_color(_c: Color) -> void:
+	_set_mode("")
+	if Time.get_ticks_msec() - _lid_ms > 400:   # в палитре палец ведут, крышка звякает один раз
+		_hit("lid", 0.35)
+	_lid_ms = Time.get_ticks_msec()
+
 func _select_tool(i: int) -> void:
 	_end()
 	tool_i = i
@@ -211,6 +236,19 @@ func _refresh_options() -> void:
 
 func _on_option(name_: String, v: int) -> void:
 	match name_:
+		"sound":
+			if sound:
+				sound.set(v == 1)
+			ui.set_sound(v == 1)
+			_hit("lid", 0.5)
+			return
+		"lang":
+			var l := "ru" if v == 0 else "en"
+			if page:
+				page.setLang(l)
+			ui.set_lang(l)
+			_refresh_options()
+			return
 		"nozzle":
 			nozzle = v
 			_select_tool(tool_i)
@@ -220,6 +258,7 @@ func _on_option(name_: String, v: int) -> void:
 		"pin":
 			card.fixed = true
 			card.place()
+			_hit("card", 0.7)
 			ui.hint(ui.t.sten3)
 			if WallUI.TOOLS[tool_i] == "palm":
 				_select_tool(0)
@@ -239,6 +278,7 @@ func _on_stencil(i: int) -> void:
 	var span := minf(ui.free.size.x, ui.free.size.y) / view.ppm * WallView.PXM
 	card.put(i, view.to_wall(ui.free.get_center()), clampf(span * 0.5, 120.0, 900.0))
 	ui.mark("stencil", true)
+	_hit("card", 0.5, 0.85)
 	ui.hint(ui.t.sten1 if ui.touch else ui.t.sten2, 4.0)
 	_refresh_options()
 
@@ -252,6 +292,9 @@ func _on_action(a: String) -> void:
 	match a:
 		"stencil":
 			ui.toggle_stencils()
+		"menu":
+			_end()
+			ui.toggle_menu()
 		"hand", "pipette", "flag":
 			_end()
 			ui.close_popups()
@@ -698,6 +741,7 @@ func _print_palm() -> void:
 	q.angle = int(roundf(fposmod(hand_angle, TAU) / TAU * 1024.0)) & 1023
 	q.mirror = hand_right == 0   # у правой ладони на стене большой палец слева, так и нарисованы отпечатки
 	_one(q, view.to_wall(pointer))
+	_hit("palm", 0.8, 1.2 if hand_child else 1.0, pointer.x)
 
 func _splash() -> void:
 	bucket_wait = false
@@ -705,6 +749,7 @@ func _splash() -> void:
 	var at := view.to_wall(pointer)
 	var r := radius()
 	_one(make_path(StrokePath.SPLAT, StrokePath.ACRYL, r), at)
+	_hit("splash", 0.9, clampf(1.35 - r / 500.0, 0.8, 1.3), pointer.x)
 	# Потёки: обычные мазки, их считает автор
 	for i in randi_range(4, 7):
 		var q := make_path(StrokePath.MARKER, StrokePath.ACRYL, randf_range(2.2, 5.5) * clampf(r / 150.0, 0.6, 1.3))
@@ -753,6 +798,68 @@ func _run_pole(dt: float) -> void:
 		if pole_stop < 0.0 or pole_v.length() < 20.0:
 			_end()
 
+# ---------- звук ----------
+
+func _side(x: float) -> float:
+	return clampf(x / maxf(ui.size.x, 1.0) * 1.2 - 0.6, -0.6, 0.6)
+
+func _hit(name_: String, vol: float, rate := 1.0, x := -1.0) -> void:
+	if sound:
+		sound.once(name_, vol, rate, _side(x) if x >= 0.0 else 0.0)
+
+func _far_heard(id: int, q: StrokePath) -> void:
+	if q.tool == StrokePath.MARKER and q.paint == StrokePath.ACRYL:
+		return   # потёк
+	var n: String = {StrokePath.SPRAY: "spray", StrokePath.MARKER: "marker", StrokePath.CHALK: "chalk", StrokePath.BRUSH: "brush", StrokePath.ROLLER: "roller",
+		StrokePath.SPLAT: "!splash", StrokePath.PALM: "!palm"}.get(q.tool, "marker")
+	far_hands[id] = {"n": n, "t": 0.0, "vol": 0.0, "side": 0.0, "at": Vector2(-1, -1)}
+
+## Чужая рука слышна тем тише, чем дальше она от середины экрана и чем дальше отошли мы сами
+func _far_moved(id: int, _seq: int, pts: PackedInt32Array) -> void:
+	var h: Dictionary = far_hands.get(id, {})
+	if h.is_empty() or sound == null:
+		return
+	var p := Vector2(pts[-2], pts[-1]) / 8.0
+	var r := view.visible_px()
+	var off := (p - r.get_center()) / (r.size * 0.5)
+	var near := clampf(1.5 - off.length() * 0.6, 0.0, 1.0) * clampf(2600.0 / r.size.x, 0.25, 1.0)
+	h.side = clampf(off.x * 0.8, -0.9, 0.9)
+	if h.n[0] == "!":
+		if near > 0.02:
+			sound.once(h.n.substr(1), 0.35 * near, 1.0, h.side)
+		far_hands.erase(id)
+		return
+	h.vol = 0.3 * near * (1.0 if h.n == "spray" or h.at.distance_to(p) > 6.0 else 0.0)
+	h.at = p
+	h.t = 0.4
+
+func _run_sound(dt: float) -> void:
+	var k := tool_key()
+	var v := pointer.distance_to(heard_at) / maxf(dt, 0.001)
+	heard_at = pointer
+	if k == "pole":
+		v = pole_v.length() / WallView.PXM * view.ppm
+	loud = lerpf(loud, pow(clampf(v / 1100.0, 0.0, 1.0), 0.6) if stroke else 0.0, minf(dt * 12.0, 1.0))
+	if stroke:
+		var x := _side(pointer.x)
+		var c: Array = TOOLS[k]
+		var big := inverse_lerp(sqrt(c[2]), sqrt(c[3]), sqrt(radius()))
+		match k:
+			"spray": sound.hold("spray", 0.55 + 0.3 * big, 1.12 - 0.22 * big, x)
+			"thin": sound.hold("spray", 0.3 + 0.15 * big, 1.4 - 0.15 * big, x)
+			"pole": sound.hold("roller", loud, 0.85 - 0.12 * big, x)
+			_: sound.hold(k, loud * (0.75 + 0.25 * big), 1.1 - 0.2 * big + 0.12 * loud, x)
+	var n := 0
+	for id in far_hands.keys():
+		var h: Dictionary = far_hands[id]
+		h.t -= dt
+		if h.t < -20.0:
+			far_hands.erase(id)
+		elif h.t > 0.0 and h.vol > 0.01 and n < 3:
+			n += 1
+			sound.hold("%s@%d" % [h.n, id], h.vol, 1.0, h.side)
+	sound.away(clampf(sqrt(view.visible_px().size.x / (WallView.WALL.x * WallView.PXM)) * 1.4, 0.0, 1.0))
+
 # ---------- кадр ----------
 
 func _process(dt: float) -> void:
@@ -783,6 +890,8 @@ func _process(dt: float) -> void:
 	_tell_view(dt)
 	_run_curtain(minf(dt, 0.25))
 	_show_pointer()
+	if sound:
+		_run_sound(dt)
 	map_t += dt
 	if tell_state and js_tiles == null and canvas.blurred():
 		blur_ms += dt * 1000.0
@@ -815,6 +924,8 @@ func _run_curtain(dt: float) -> void:
 	if curtain_n >= 3 or (curtain_f > WallCanvas.LODS + 1 and curtain_ft > 0.7) or (placed and curtain_t > 20.0 and canvas.known):
 		js_tiles.show()
 		js_tiles = null
+		if page.first("seen"):
+			ui.hint(ui.t.hello1 if ui.touch else ui.t.hello0, 7.0)
 		canvas.hurry = false
 	elif not net.online and curtain_t > 6.0:
 		js_tiles.say("offline")

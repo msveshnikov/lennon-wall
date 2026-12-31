@@ -20,4 +20,5 @@ fi
 tools/build_web.sh
 rsync -a --delete --exclude manifest.json build/base/ $W/base/ && cp build/base/manifest.json $W/base/
 [ "${1:-}" = server ] && sudo systemctl restart wall-server
-cp build/web/{load.js,decode.js,decode.wasm,index.*,cover.jpg} $W/; rm -f $W/index.png
+rsync -a --delete build/web/sfx/ $W/sfx/
+cp build/web/{load.js,sound.js,decode.js,decode.wasm,index.*,cover.jpg} $W/; rm -f $W/index.png

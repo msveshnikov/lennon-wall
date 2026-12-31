@@ -1,6 +1,6 @@
 class_name WallUI
 extends Control
-## Черновой интерфейс этапа 1: деревянный ящик с предметами, цвета, ползунок размера, мини-карта.
+## Ящик с предметами и банками краски, эмалевые кнопки, ползунок размера, мини-карта. Картинки делает assets/blender.
 ## Ничего не решает сам: шлёт сигналы, а показывает то, что скажет main.
 
 signal tool_picked(i: int)
@@ -27,6 +27,8 @@ const TXT := {
 		"flag": "Коснись рисунка, на который жалуешься", "why": "Что не так с этим рисунком?", "why0": "Оскорбление или ненависть", "why1": "Непристойность",
 		"why2": "Реклама или спам", "why3": "Испортили чужую работу", "why4": "Другое", "back": "Передумал",
 		"flag0": "Жалоба отправлена, модератор посмотрит", "flag1": "Это начальный рисунок стены. Его можно закрасить", "flag2": "Жалоб уже достаточно, спасибо",
+		"sound1": "Звук включён", "sound0": "Звук выключен", "menu": "Звук и язык", "mix": "Смешать свой цвет", "size": "Размер", "stencil": "Трафареты", "pipette": "Пипетка", "undo": "Отменить", "eye": "Спрятать всё лишнее", "handb": "Рука",
+		"hello1": "Рисуй одним пальцем. Двумя двигай стену и приближай", "hello0": "Рисуй мышью. Колесо приближает, правая кнопка двигает стену",
 		"mute1": "Рисовать на стене тебе больше нельзя, смотреть можно", "mute2": "С этого адреса рисовать пока нельзя, попробуй через час"},
 	"en": {"spray": "Spray can", "marker": "Marker", "chalk": "Chalk", "brush": "Brush", "roller": "Roller", "pole": "Pole roller",
 		"bucket": "Bucket", "palm": "Handprint", "wide": "Wide", "thin": "Thin", "acryl": "Acrylic", "oil": "Oil", "left": "Left",
@@ -39,15 +41,24 @@ const TXT := {
 		"flag": "Touch the painting you want to report", "why": "What is wrong with this painting?", "why0": "Insult or hate", "why1": "Obscene",
 		"why2": "Ads or spam", "why3": "Ruined someone's work", "why4": "Something else", "back": "Never mind",
 		"flag0": "Report sent, a moderator will look at it", "flag1": "This is the wall's original artwork. You can paint over it", "flag2": "That is enough reports for now, thank you",
+		"sound1": "Sound is on", "sound0": "Sound is off", "menu": "Sound and language", "mix": "Mix your own colour", "size": "Size", "stencil": "Stencils", "pipette": "Colour picker", "undo": "Undo", "eye": "Hide the tools", "handb": "Hand",
+		"hello1": "Paint with one finger. Move and zoom the wall with two", "hello0": "Paint with the mouse. The wheel zooms, the right button moves the wall",
 		"mute1": "You can no longer paint on this wall, but you can look", "mute2": "Painting from this address is paused, try again in an hour"},
 }
 
 var t: Dictionary
+var lang := ""
+var sound_on := true
 var free := Rect2()                 # место без панелей
 var color := Color(COLORS[2])
 var touch := false
 var _box := Panel.new()
-var _wood := NinePatchRect.new()
+var _lip := Control.new()
+var _recess := Rect2()
+var _shelf := Rect2()              # полка с банками
+var _tool_max := 90.0
+var _lift := PackedFloat32Array([1, 0, 0, 0, 0, 0, 0, 0])
+var _tool_btn: Array[Button] = []
 var _tools: Array[Control] = []
 var _tool_row := HBoxContainer.new()
 var _scroll := ScrollContainer.new()
@@ -58,7 +69,14 @@ var _side_btn := {}
 var _slider := VSlider.new()
 var _opts := HBoxContainer.new()
 var _hint := Label.new()
+var _menu: PanelContainer
+var _menu_btn: Button
+var _menu_rows := {}
+var _track := Control.new()
+var _mark := StyleBoxFlat.new()
+var _map_frame := Panel.new()
 var _hint_t := 0.0
+var _hint_y := 0.0
 var _map := Control.new()
 var _map_live := Control.new()
 var _dots := Control.new()
@@ -81,15 +99,10 @@ var cur_tool := 0
 var hidden_ui := false
 var _preview_t := 0.0
 
-func _style(c: Color, rad := 12, border := Color.TRANSPARENT, pad := 10) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = c
-	s.set_corner_radius_all(rad)
-	s.set_border_width_all(3 if border.a > 0.0 else 0)
-	s.border_color = border
-	s.content_margin_left = pad
-	s.content_margin_right = pad
-	return s
+const BLUE := preload("res://assets/ui/plate_blue.png")
+const YELLOW := preload("res://assets/ui/plate_yellow.png")
+const CREAM := Color("fff6e6")
+const INK := Color("33200f")
 
 func _button(cb: Callable, size_ := Vector2(48, 48)) -> Button:
 	var b := Button.new()
@@ -98,97 +111,120 @@ func _button(cb: Callable, size_ := Vector2(48, 48)) -> Button:
 	b.pressed.connect(cb)
 	return b
 
+## Эмалевая табличка, выбранная жёлтая
 func _paint_button(b: Button, on: bool) -> void:
-	var c := Color("8a6239") if on else Color("3a2a1ee0")
-	b.add_theme_stylebox_override("normal", _style(c, 12, Color("ffd21f") if on else Color.TRANSPARENT))
-	b.add_theme_stylebox_override("hover", _style(c.lightened(0.08), 12, Color("ffd21f") if on else Color.TRANSPARENT))
-	b.add_theme_stylebox_override("pressed", _style(c.darkened(0.15), 12, Color("ffd21f") if on else Color.TRANSPARENT))
+	var tex: Texture2D = YELLOW if on else BLUE
+	b.add_theme_stylebox_override("normal", PlateBox.make(tex, 3.0, 40.0, 12.0))
+	b.add_theme_stylebox_override("hover", PlateBox.make(tex, 3.0, 40.0, 12.0, Color(1.12, 1.12, 1.12)))
+	b.add_theme_stylebox_override("pressed", PlateBox.make(tex, 3.0, 40.0, 12.0, Color(0.78, 0.78, 0.78)))
+	for k in ["font_color", "font_hover_color", "font_pressed_color"]:
+		b.add_theme_color_override(k, INK if on else CREAM)
+	if b.get_child_count() and b.get_child(0) is TextureRect and b.has_meta("line"):
+		b.get_child(0).modulate = INK.lightened(0.05) if on else Color.WHITE
 
 func _icon_button(icon: String, cb: Callable) -> Button:
 	var b := _button(cb)
 	_paint_button(b, false)
 	var r := TextureRect.new()
-	r.texture = load("res://assets/ui/b_%s.svg" % icon)
+	r.texture = load("res://assets/ui/cards.png" if icon == "stencil" else "res://assets/ui/b_%s.svg" % icon)
+	if icon != "stencil" and icon != "flag":
+		b.set_meta("line", true)
 	r.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	r.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 	r.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
-	r.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 9)
+	r.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 2 if icon == "stencil" else 11)
 	r.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	b.add_child(r)
 	return b
 
 func _ready() -> void:
-	t = TXT["ru" if OS.get_locale_language() in ["ru", "uk", "be", "kk"] else "en"]
+	if lang == "":
+		lang = "ru" if OS.get_locale_language() in ["ru", "uk", "be", "kk"] else "en"
+	t = TXT[lang]
+	theme = Theme.new()
+	theme.default_font = preload("res://assets/ui/rubik.ttf")
+	theme.default_font_size = 16
+	theme.set_stylebox("panel", "TooltipPanel", _dark(8.0))
+	texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 	mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_ring.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_ring.draw.connect(_draw_ring)
 	add_child(_ring)
-	# Ящик
+	# Ящик: доски и нутро, предметы, передняя планка поверх их низа, банки на полке
 	_box.add_theme_stylebox_override("panel", StyleBoxEmpty.new())
+	_box.draw.connect(_draw_box)
 	add_child(_box)
-	_wood.texture = preload("res://assets/ui/wood.png")
-	_wood.axis_stretch_horizontal = NinePatchRect.AXIS_STRETCH_MODE_TILE
-	_wood.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	_box.add_child(_wood)
 	_tool_row.add_theme_constant_override("separation", 0)
 	_box.add_child(_tool_row)
-	var slot := _style(Color(1, 0.84, 0.35, 0.22), 10, Color(1, 0.82, 0.13, 0.8))
-	slot.set_border_width_all(2)
 	for i in TOOLS.size():
 		var b := Button.new()
 		b.focus_mode = Control.FOCUS_NONE
-		b.custom_minimum_size = Vector2(44, 48)
+		b.custom_minimum_size = Vector2(38, 48)
 		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		for s in ["normal", "hover", "pressed"]:
 			b.add_theme_stylebox_override(s, StyleBoxEmpty.new())
-		b.tooltip_text = "%s (%d)" % [t[TOOLS[i]], i + 1]
 		b.pressed.connect(func(): tool_picked.emit(i))
 		var art := Control.new()
 		art.mouse_filter = Control.MOUSE_FILTER_IGNORE
-		art.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR_WITH_MIPMAPS
 		art.set_anchors_preset(Control.PRESET_FULL_RECT)
-		var layers := [load("res://assets/ui/%s.svg" % TOOLS[i]), load("res://assets/ui/%s_c.svg" % TOOLS[i]), load("res://assets/ui/%s_t.svg" % TOOLS[i])]
+		var tex: Texture2D = load("res://assets/ui/%s_a.png" % TOOLS[i])
+		art.material = _prop_material(TOOLS[i])
 		art.draw.connect(func():
-			var on := cur_tool == i
-			var h := art.size.y * (1.16 if on else 0.98)
-			var w := h * 64.0 / 84.0
-			if w > art.size.x * 1.12:
-				w = art.size.x * 1.12
-				h = w * 84.0 / 64.0
-			var r := Rect2((art.size.x - w) * 0.5, art.size.y - h - (9.0 if on else -4.0), w, h)
-			if on:
-				art.draw_style_box(slot, Rect2(2, 2, art.size.x - 4, art.size.y - 2))
-			art.draw_texture_rect(layers[0], r, false)
-			art.draw_texture_rect(layers[1], r, false, color)
-			art.draw_texture_rect(layers[2], r, false))
+			var up := _lift[i]
+			var k: float = {"roller": 0.86, "pole": 1.17}.get(TOOLS[i], 1.0)   # валики рядом: головы на разной высоте
+			var w := minf(art.size.x * 1.42, _tool_max / 1.3125) * k * (1.0 + 0.10 * up)
+			var h := w * 1.3125
+			var r := Rect2((art.size.x - w) * 0.5, art.size.y - h - 11.0 * up, w, h)
+			art.draw_texture_rect(tex, Rect2(r.position + Vector2(4.0, 3.0), r.size), false, Color(0, 0, 0, 0.32))
+			art.draw_texture_rect(tex, r, false, Color(color, 1.0)))
 		b.add_child(art)
 		_tool_row.add_child(b)
+		_tool_btn.append(b)
 		_tools.append(art)
-	# Цвета
+	_lip.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_lip.draw.connect(func():
+		var tex := preload("res://assets/ui/lip.png")
+		_lip.draw_rect(Rect2(0, _lip.size.y - 1.0, _lip.size.x, 4.0), Color(0, 0, 0, 0.25))
+		_lip.draw_texture_rect_region(tex, Rect2(Vector2.ZERO, _lip.size), Rect2(300, 6, minf(_lip.size.x * 2.0, 2100.0), 50)))
+	_box.add_child(_lip)
 	_scroll.vertical_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
 	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_SHOW_NEVER
 	_box.add_child(_scroll)
 	_colors.add_theme_constant_override("h_separation", 0)
 	_colors.add_theme_constant_override("v_separation", 0)
 	_scroll.add_child(_colors)
-	var mix := _icon_button("mix", _toggle_picker)
-	mix.mouse_filter = Control.MOUSE_FILTER_PASS
-	_colors.add_child(mix)
-	for i in COLORS.size():
-		var c := Color(COLORS[i])
-		var b := _button(func(): _set_color(c))
+	_mark.bg_color = Color("ffd21f")
+	_mark.set_corner_radius_all(3)
+	_mark.shadow_color = Color(1, 0.82, 0.12, 0.45)
+	_mark.shadow_size = 4
+	var tin_mat := _prop_material("tin")
+	for i in range(-1, COLORS.size()):
+		var c := Color(COLORS[i]) if i >= 0 else Color.WHITE
+		var b := _button((func(): _set_color(c)) if i >= 0 else _toggle_picker)
 		b.mouse_filter = Control.MOUSE_FILTER_PASS
 		for s in ["normal", "hover", "pressed"]:
 			b.add_theme_stylebox_override(s, StyleBoxEmpty.new())
-		b.draw.connect(func():
-			var o := b.size * 0.5
-			var on := color.is_equal_approx(c)
-			b.draw_circle(o + Vector2(0, 2), 19.0, Color(0, 0, 0, 0.35), true, -1.0, true)
-			b.draw_circle(o, 21.0 if on else 18.0, Color("ffd21f") if on else c.darkened(0.35), true, -1.0, true)
-			b.draw_circle(o, 17.0, c, true, -1.0, true)
-			b.draw_arc(o, 12.0, PI * 1.05, PI * 1.6, 12, Color(1, 1, 1, 0.45), 3.0, true))
+		var tex: Texture2D = load("res://assets/ui/tin_a.png" if i >= 0 else "res://assets/ui/mixtin.png")
+		var halo := Control.new()
+		halo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		halo.set_anchors_preset(Control.PRESET_FULL_RECT)
+		var on := func() -> bool: return color.is_equal_approx(c) if i >= 0 else not _is_stock(color)
+		halo.draw.connect(func():
+			if on.call():
+				halo.draw_style_box(_mark, Rect2(5, halo.size.y - 5.0, halo.size.x - 10.0, 5.0)))
+		b.add_child(halo)
+		var art := Control.new()
+		art.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		art.set_anchors_preset(Control.PRESET_FULL_RECT)
+		if i >= 0:
+			art.material = tin_mat
+		art.draw.connect(func():
+			var w := 60.0 if on.call() else 56.0
+			art.draw_texture_rect(tex, Rect2((art.size - Vector2(w, w)) * 0.5 + Vector2(0, -2.0 if on.call() else 0.5), Vector2(w, w)), false, Color(c, 1.0)))
+		b.add_child(art)
 		_colors.add_child(b)
-		_swatches.append(b)
+		_swatches.append(halo)
+		_swatches.append(art)
 	# Кнопки сбоку
 	_side.add_theme_constant_override("separation", 6)
 	add_child(_side)
@@ -198,22 +234,26 @@ func _ready() -> void:
 		_side_btn[a] = b
 	_flag = _icon_button("flag", func(): action.emit("flag"))   # отдельно от рисования, в углу
 	_side_btn.flag = _flag
-	_flag.tooltip_text = t.flag
 	add_child(_flag)
+	_menu_btn = _icon_button("menu", func(): action.emit("menu"))
+	_side_btn.menu = _menu_btn
+	add_child(_menu_btn)
 	# Размер
 	_slider.focus_mode = Control.FOCUS_NONE
 	_slider.step = 0.005
 	_slider.max_value = 1.0
-	var track := _style(Color("00000066"), 6, Color.TRANSPARENT, 6)
-	_slider.add_theme_stylebox_override("slider", track)
-	var fill := _style(Color("ffffffb0"), 6, Color.TRANSPARENT, 6)
-	_slider.add_theme_stylebox_override("grabber_area", fill)
-	_slider.add_theme_stylebox_override("grabber_area_highlight", fill)
-	var knob := _knob()
+	for k in ["slider", "grabber_area", "grabber_area_highlight"]:
+		_slider.add_theme_stylebox_override(k, StyleBoxEmpty.new())
+	var none := ImageTexture.create_from_image(Image.create_empty(44, 44, false, Image.FORMAT_RGBA8))
 	for k in ["grabber", "grabber_highlight", "grabber_disabled"]:
-		_slider.add_theme_icon_override(k, knob)
+		_slider.add_theme_icon_override(k, none)
+	_track.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_track.set_anchors_preset(Control.PRESET_FULL_RECT)
+	_track.draw.connect(_draw_slider)
+	_slider.add_child(_track)
 	_slider.value_changed.connect(func(v):
 		_preview_t = 0.8
+		_track.queue_redraw()
 		size_changed.emit(v))
 	add_child(_slider)
 	_opts.add_theme_constant_override("separation", 6)
@@ -240,7 +280,6 @@ func _ready() -> void:
 	frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	frame.draw.connect(func():
 		var r := Rect2(map_view.position * _map.size, map_view.size * _map.size).intersection(Rect2(Vector2.ZERO, _map.size)).grow(-1.0)
-		frame.draw_rect(Rect2(Vector2.ZERO, _map.size), Color(0.23, 0.16, 0.12), false, 4.0)
 		frame.draw_rect(r, Color(0, 0, 0, 0.5), false, 4.0)
 		frame.draw_rect(r, Color.WHITE, false, 2.0))
 	_map.add_child(frame)
@@ -251,36 +290,143 @@ func _ready() -> void:
 			_dots.draw_circle(p * _map.size, 6.5, Color(0.1, 0.07, 0.05, 0.8))
 			_dots.draw_circle(p * _map.size, 3.0 + 2.0 * beat, Color(1.0, 0.83, 0.2)))
 	_map.add_child(_dots)
+	var fr := PlateBox.make(preload("res://assets/ui/frame.png"), 3.0, 40.0, 0.0)
+	fr.centre = false
+	_map_frame.add_theme_stylebox_override("panel", fr)
+	_map_frame.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(_map_frame)
 	# Подсказка
 	_hint.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	_hint.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_hint.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	_hint.add_theme_font_size_override("font_size", 18)
-	_hint.add_theme_constant_override("outline_size", 8)
-	_hint.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.75))
+	_hint.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	_hint.add_theme_color_override("font_color", CREAM)
+	_hint.add_theme_stylebox_override("normal", _dark(16.0))
+	_hint.visible = false
 	add_child(_hint)
 	_build_stencils()
 	_build_picker()
 	_build_why()
+	_build_menu()
+	_relabel()
 
-func _knob() -> Texture2D:
-	var im := Image.create_empty(40, 40, false, Image.FORMAT_RGBA8)
-	for y in 40:
-		for x in 40:
-			var d := Vector2(x - 19.5, y - 19.5).length()
-			var c := Color("fff6e6") if d < 15.0 else Color("3a2a1e")
-			c.a = clampf(19.5 - d, 0.0, 1.0)
-			im.set_pixel(x, y, c)
-	return ImageTexture.create_from_image(im)
+func _dark(pad: float) -> StyleBoxFlat:
+	var s := StyleBoxFlat.new()
+	s.bg_color = Color(0.13, 0.085, 0.05, 0.88)
+	s.set_corner_radius_all(18 if pad > 10.0 else 8)
+	s.set_content_margin_all(pad * 0.55)
+	s.content_margin_left = pad
+	s.content_margin_right = pad
+	return s
+
+func _prop_material(name_: String) -> ShaderMaterial:
+	var m := ShaderMaterial.new()
+	m.shader = preload("res://shaders/prop.gdshader")
+	m.set_shader_parameter("b", load("res://assets/ui/%s_b.png" % name_))
+	return m
+
+func _is_stock(c: Color) -> bool:
+	for k in COLORS:
+		if c.is_equal_approx(Color(k)):
+			return true
+	return false
+
+func _draw_box() -> void:
+	var tex := preload("res://assets/ui/board.png")
+	var s := _box.size
+	# Доска рисуется двумя половинами от своих краёв: уголки всегда на месте, волокно не тянется
+	var k := clampf(2400.0 / s.x, 1.0, 2.0)
+	var y := 0.0 if s.y > 100.0 and _recess.size.x < s.x else 120.0
+	var to := _shelf if _recess.size.x >= s.x else Rect2(Vector2.ZERO, s)
+	var x := 0.0 if s.x > 1500.0 else 70.0      # на тесном экране без уголков, они спорят с банками
+	k = minf(k, (2400.0 - x * 2.0) / s.x)
+	for i in 2:
+		var w := s.x * 0.5
+		_box.draw_texture_rect_region(tex, Rect2(i * w, to.position.y, w, to.size.y), Rect2(x if i == 0 else 2400.0 - x - w * k, y, w * k, 240.0 - y))
+	_box.draw_rect(Rect2(0, 0, s.x, 1.5), Color(1, 0.85, 0.6, 0.35))
+	_box.draw_texture_rect_region(preload("res://assets/ui/recess.png"), _recess, Rect2(0, 0, minf(_recess.size.x * 2.0, 1200.0), 200))
+	if _recess.size.x < s.x:
+		_box.draw_rect(Rect2(_recess.end.x, 0, 3.0, s.y), Color(0, 0, 0, 0.35))
+		_box.draw_rect(Rect2(_recess.end.x + 3.0, 0, 1.5, s.y), Color(1, 0.85, 0.6, 0.3))
+
+## Клин: внизу тонко, наверху толсто. На ручке краска в выбранном цвете
+func _draw_slider() -> void:
+	var w := _track.size.x * 0.5
+	var y0 := 22.0
+	var y1 := _track.size.y - 22.0
+	for q in [[2.5, Color("2a1c12")], [0.0, Color("efe4d2")]]:
+		var a: float = 9.0 + q[0]
+		var b: float = 2.0 + q[0]
+		_track.draw_circle(Vector2(w, y0), a, q[1], true, -1.0, true)
+		_track.draw_circle(Vector2(w, y1), b, q[1], true, -1.0, true)
+		_track.draw_colored_polygon(PackedVector2Array([Vector2(w - a, y0), Vector2(w + a, y0), Vector2(w + b, y1), Vector2(w - b, y1)]), q[1])
+	var p := Vector2(w, lerpf(y1, y0, _slider.value))
+	var r := lerpf(12.0, 19.0, _slider.value)
+	_track.draw_circle(p + Vector2(0, 2), r + 2.5, Color(0, 0, 0, 0.35), true, -1.0, true)
+	_track.draw_circle(p, r + 2.0, Color("14346b"), true, -1.0, true)
+	_track.draw_circle(p, r, CREAM, true, -1.0, true)
+	_track.draw_circle(p, r - 3.0, color, true, -1.0, true)
 
 func _popup() -> PanelContainer:
 	var p := PanelContainer.new()
-	var s := _style(Color("2e2118f2"), 14, Color("6b4a2c"))
-	s.set_content_margin_all(10)
-	p.add_theme_stylebox_override("panel", s)
+	p.add_theme_stylebox_override("panel", PlateBox.make(preload("res://assets/ui/paper.png"), 3.0, 66.0, 20.0))
 	p.visible = false
 	add_child(p)
 	return p
+
+func _build_menu() -> void:
+	_menu = _popup()
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 8)
+	_menu.add_child(v)
+	var b := _icon_button("sound", func(): option_picked.emit("sound", 0 if sound_on else 1))
+	b.custom_minimum_size = Vector2(196, 50)
+	b.get_child(0).set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE, Control.PRESET_MODE_MINSIZE, 11)
+	b.get_child(0).custom_minimum_size.x = 28
+	b.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	v.add_child(b)
+	_menu_rows.sound = b
+	var h := HBoxContainer.new()
+	h.add_theme_constant_override("separation", 8)
+	v.add_child(h)
+	for l in [["ru", "Русский"], ["en", "English"]]:
+		var q := _button(func(): option_picked.emit("lang", 0 if l[0] == "ru" else 1), Vector2(104, 50))
+		q.text = l[1]
+		h.add_child(q)
+		_menu_rows[l[0]] = q
+
+func toggle_menu() -> void:
+	var on := not _menu.visible
+	close_popups()
+	_menu.visible = on
+	layout(size)
+
+func set_sound(on: bool) -> void:
+	sound_on = on
+	_relabel()
+
+func set_lang(l: String) -> void:
+	lang = l
+	t = TXT[l]
+	_relabel()
+	layout(size)
+
+## Все надписи, которые живут долго
+func _relabel() -> void:
+	for i in TOOLS.size():
+		_tool_btn[i].tooltip_text = "%s (%d)" % [t[TOOLS[i]], i + 1]
+	for k in _side_btn:
+		_side_btn[k].tooltip_text = t["handb" if k == "hand" else k]
+	_colors.get_child(0).tooltip_text = t.mix
+	_why.find_child("Q", true, false).text = t.why
+	var g := _why.find_child("G", true, false)
+	for i in 6:
+		g.get_child(i).text = t["why%d" % i] if i < 5 else t.back
+	_menu_rows.sound.text = t["sound%d" % int(sound_on)]
+	_menu_rows.sound.get_child(0).texture = load("res://assets/ui/b_%s.svg" % ("sound" if sound_on else "mute"))
+	_paint_button(_menu_rows.ru, lang == "ru")
+	_paint_button(_menu_rows.en, lang == "en")
 
 func _build_stencils() -> void:
 	_sten_row = _popup()
@@ -292,11 +438,12 @@ func _build_stencils() -> void:
 		var b := _button(func():
 			_sten_row.visible = false
 			stencil_picked.emit(i), Vector2(64, 64))
-		_paint_button(b, false)
+		for k in ["normal", "hover", "pressed"]:
+			b.add_theme_stylebox_override(k, StyleBoxEmpty.new())
 		var r := TextureRect.new()
 		r.texture = load("res://assets/ui/st%d.png" % i)
 		r.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
-		r.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 5)
+		r.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT, Control.PRESET_MODE_MINSIZE, 3)
 		r.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		b.add_child(r)
 		g.add_child(b)
@@ -308,22 +455,23 @@ func _build_why() -> void:
 	v.add_theme_constant_override("separation", 6)
 	_why.add_child(v)
 	var q := Label.new()
-	q.text = t.why
+	q.name = "Q"
+	q.add_theme_color_override("font_color", INK)
 	q.add_theme_font_size_override("font_size", 17)
 	v.add_child(q)
 	var g := GridContainer.new()
 	g.name = "G"
 	g.add_theme_constant_override("h_separation", 6)
 	g.add_theme_constant_override("v_separation", 6)
+	g.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	v.add_child(g)
 	for i in 6:
 		var b := _button(func():
 			_why.visible = false
-			flag_picked.emit(i if i < 5 else -1), Vector2(236, 46))
-		b.text = t["why%d" % i] if i < 5 else t.back
+			flag_picked.emit(i if i < 5 else -1), Vector2(236, 48))
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		b.add_theme_font_size_override("font_size", 16)
 		_paint_button(b, false)
-		b.add_theme_stylebox_override("normal", _style(Color("5a4029"), 10))
 		g.add_child(b)
 
 func ask_why() -> void:
@@ -371,8 +519,9 @@ func _place_dots() -> void:
 	_hs.get_node("Dot").position = Vector2(_hue, 0.5) * _hs.size
 
 func _toggle_picker() -> void:
-	_picker.visible = not _picker.visible
-	_sten_row.visible = false
+	var on := not _picker.visible
+	close_popups()
+	_picker.visible = on
 	_hue = color.h; _sat = color.s; _val = color.v
 	layout(size)
 	await get_tree().process_frame
@@ -383,10 +532,7 @@ func _set_color(c: Color) -> void:
 	_color_changed()
 
 func _color_changed() -> void:
-	for a in _tools:
-		a.queue_redraw()
-	for b in _swatches:
-		b.queue_redraw()
+	_color_changed_quiet()
 	color_picked.emit(color)
 
 ## Пипетка: цвет сменился, но режим не трогаем
@@ -395,20 +541,23 @@ func _color_changed_quiet() -> void:
 		a.queue_redraw()
 	for b in _swatches:
 		b.queue_redraw()
+	_track.queue_redraw()
 
 ## Закрыть всплывающее; true, если было что закрывать
 func close_popups() -> bool:
-	var was := _picker.visible or _sten_row.visible or _why.visible
+	var was := _picker.visible or _sten_row.visible or _why.visible or _menu.visible
 	if _why.visible:
 		_why.visible = false
 		flag_picked.emit(-1)
 	_picker.visible = false
 	_sten_row.visible = false
+	_menu.visible = false
 	return was
 
 func toggle_stencils() -> void:
-	_sten_row.visible = not _sten_row.visible
-	_picker.visible = false
+	var on := not _sten_row.visible
+	close_popups()
+	_sten_row.visible = on
 	layout(size)
 
 func select_tool(i: int, has_size: bool, v: float) -> void:
@@ -417,6 +566,7 @@ func select_tool(i: int, has_size: bool, v: float) -> void:
 		a.queue_redraw()
 	_slider.visible = has_size and not hidden_ui
 	_slider.set_value_no_signal(v)
+	_track.queue_redraw()
 
 func set_size_value(v: float) -> void:
 	_slider.value = v
@@ -444,10 +594,18 @@ func mark(name_: String, on: bool) -> void:
 func hint(text: String, sec := 2.5) -> void:
 	_hint.text = text
 	_hint_t = sec
+	_place_hint()
+
+func _place_hint() -> void:
+	var f := _hint.get_theme_font("font")
+	var most := minf(size.x - 48.0, 620.0) - 34.0
+	_hint.size = Vector2(minf(f.get_string_size(_hint.text, HORIZONTAL_ALIGNMENT_LEFT, -1, 18).x + 2.0, most) + 34.0, 0)
+	_hint.size.y = _hint.get_minimum_size().y
+	_hint.position = Vector2((size.x - _hint.size.x) * 0.5, _hint_y)
 
 func set_hidden(h: bool) -> void:
 	hidden_ui = h
-	for c in [_box, _slider, _opts, _map]:
+	for c in [_box, _slider, _opts, _map, _map_frame]:
 		c.visible = not h
 	for k in _side_btn:
 		_side_btn[k].visible = not h or k == "eye"
@@ -456,6 +614,11 @@ func set_hidden(h: bool) -> void:
 	layout(size)
 
 func _process(dt: float) -> void:
+	for i in _lift.size():
+		var goal := 1.0 if i == cur_tool else 0.0
+		if _lift[i] != goal:
+			_lift[i] = move_toward(lerpf(_lift[i], goal, minf(dt * 14.0, 1.0)), goal, dt)
+			_tools[i].queue_redraw()
 	if not _others.is_empty():
 		_dots.queue_redraw()
 	if _hint_t > 0.0:
@@ -503,58 +666,76 @@ func layout(s: Vector2) -> void:
 	size = s
 	var low := s.x > s.y and s.y < 520.0
 	var wide := s.x >= 1150.0 and not low
-	var tool_h := 50.0 if low else (60.0 if not wide else 84.0)
 	var h := 0.0
 	_colors.columns = 13 if wide else 25
 	if low:
 		h = 60.0
-		_tool_row.position = Vector2(6, 6)
-		_tool_row.size = Vector2(minf(s.x * 0.5, 8 * 56.0), tool_h)
-		_scroll.position = Vector2(_tool_row.size.x + 14, 6)
-		_scroll.size = Vector2(s.x - _tool_row.size.x - 20, 48)
+		_tool_max = 82.0
+		_tool_row.position = Vector2(6, -14)
+		_tool_row.size = Vector2(minf(s.x * 0.5, 8 * 56.0), 72)
+		_recess = Rect2(0, 0, _tool_row.size.x + 10, h)
+		_shelf = Rect2(_recess.end.x + 4, 0, s.x - _recess.end.x - 4, h)
+		_scroll.position = Vector2(_recess.end.x + 6, 6)
+		_scroll.size = Vector2(s.x - _recess.end.x - 10, 48)
 	elif wide:
 		h = 108.0
+		_tool_max = 136.0
 		var cw := 13 * 48.0
 		var tw := minf(s.x - cw - 60, 8 * 82.0)
 		var x := (s.x - tw - cw - 30) * 0.5
-		_tool_row.position = Vector2(x, 14)
-		_tool_row.size = Vector2(tw, tool_h)
+		_tool_row.position = Vector2(x, -18)
+		_tool_row.size = Vector2(tw, 123)
+		_recess = Rect2(maxf(x - 14, 0.0), 0, tw + 28, h)
+		_shelf = Rect2(_recess.end.x, 0, s.x - _recess.end.x, h)
 		_scroll.position = Vector2(x + tw + 30, 6)
 		_scroll.size = Vector2(cw, 96)
 	else:
 		h = 122.0
+		_tool_max = 94.0
+		_recess = Rect2(0, 0, s.x, 70)
+		_shelf = Rect2(0, 68, s.x, h - 68)
 		_scroll.size = Vector2(minf(s.x - 8, 25 * 48.0), 48)
-		_scroll.position = Vector2((s.x - _scroll.size.x) * 0.5, h - 54)
-		_tool_row.size = Vector2(minf(s.x - 8, 8 * 80.0), tool_h - 4)
-		_tool_row.position = Vector2((s.x - _tool_row.size.x) * 0.5, 6)
+		_scroll.position = Vector2((s.x - _scroll.size.x) * 0.5, h - 51)
+		_tool_row.size = Vector2(minf(s.x - 8, 8 * 80.0), 86)
+		_tool_row.position = Vector2((s.x - _tool_row.size.x) * 0.5, -17)
 	_box.position = Vector2(0, s.y - h)
 	_box.size = Vector2(s.x, h)
-	_wood.size = _box.size
+	_lip.position = Vector2(_recess.position.x, _recess.end.y - 10.0)
+	_lip.size = Vector2(_recess.size.x, 10.0)
+	_box.queue_redraw()
+	_lip.queue_redraw()
+	for a in _tools:
+		a.queue_redraw()
 	free = Rect2(0, 0, s.x, s.y if hidden_ui else s.y - h)
 	# Мини-карта сверху по центру
 	var mw := minf(s.x - 24.0, 460.0 if wide else (300.0 if low else 380.0))
 	_map.size = Vector2(mw, mw / 4.0)
 	_map.position = Vector2((s.x - mw) * 0.5, 8)
 	_map_live.size = _map.size
-	_hint.position = Vector2(70, _map.position.y + _map.size.y + 8)
-	_hint.size = Vector2(s.x - 140, 60)
-	var top := 8.0 if low or wide else _map.position.y + _map.size.y + 10.0
+	_map_frame.position = _map.position - Vector2(6, 6)
+	_map_frame.size = _map.size + Vector2(12, 12)
+	var top := 8.0 if low or wide else _map.position.y + _map.size.y + 12.0
 	var bottom := s.y - h - 10.0
 	_side.position = Vector2(8, top if low else maxf(top, bottom - 5 * 54 - 60.0))
 	_side.add_theme_constant_override("separation", 2 if low else 6)
 	_flag.position = Vector2(s.x - 56, 8.0 if low or wide else top)
+	_menu_btn.position = _flag.position - Vector2(54, 0)
+	_hint_y = _map.position.y + _map.size.y + 14.0 if low or wide else _flag.position.y + 58.0
+	_place_hint()
+	_menu.reset_size()
+	_menu.position = Vector2(s.x - _menu.size.x - 4.0, _flag.position.y + 50.0)
 	var sh := minf(bottom - maxf(top, _flag.position.y + 58.0), 340.0)
 	_slider.size = Vector2(44, sh)
 	if not low and not wide:
-		bottom -= 58.0   # на узком экране под ползунком переключатели
-		sh = minf(sh, bottom - top - 58.0)
+		bottom -= 80.0   # на узком экране под ползунком переключатели
+		sh = minf(sh, bottom - maxf(top, _flag.position.y + 58.0))
 		_slider.size.y = sh
 	_slider.position = Vector2(s.x - 52, bottom - sh)
 	if not low and not wide:
-		bottom += 58.0
+		bottom += 80.0
 	_opts.reset_size()
 	var ow := _opts.get_combined_minimum_size()
-	_opts.position = Vector2((s.x - ow.x) * 0.5, bottom - ow.y - (0.0 if low else 4.0))
+	_opts.position = Vector2((s.x - ow.x) * 0.5, bottom - ow.y - (18.0 if low else (34.0 if wide else 26.0)))
 	_why.get_child(0).get_node("G").columns = 2 if s.x > 560.0 else 1
 	_why.reset_size()
 	_why.position = ((free.size - _why.size) * 0.5).max(Vector2(4, 4))
