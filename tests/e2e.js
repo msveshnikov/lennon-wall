@@ -2,7 +2,7 @@
 const { chromium } = require(process.env.PW);
 (async () => {
   const [url, out, mode = 'phone'] = process.argv.slice(2);
-  const b = await chromium.launch({ executablePath: process.env.CHROME, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...(process.env.ARGS || '').split(' ').filter(Boolean)] });
+  const b = await chromium.launch({ executablePath: process.env.CHROME, args: ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', ...(process.env.ARGS ? [process.env.ARGS] : [])] });
   const vp = mode === 'phone' ? { width: 390, height: 780 } : mode === 'low' ? { width: 800, height: 360 } : { width: 1100, height: 620 };
   const c = await b.newContext({ viewport: vp, deviceScaleFactor: mode === 'phone' ? 2 : 1, hasTouch: mode === 'phone', isMobile: mode === 'phone', locale: 'ru-RU' });
   const p = await c.newPage();
