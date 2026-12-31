@@ -96,6 +96,9 @@ void fragment() {
 	float shade = mix(0.42, 1.0, smoothstep(0.10, 0.30, m.y + 0.02 * mc.a));
 	float ao = (0.55 + 0.45 * smoothstep(0.0, 0.45, m.y)) * (0.62 + 0.38 * smoothstep(0.0, 0.35, 5.0 - m.y));
 
+	// Тень листвы: издалека заметная, вплотную едва, чтобы не мешала видеть цвет
+	float sun = 1.0 - leaf_shadow(m) * mix(0.10, 0.42, smoothstep(0.0008, 0.0045, fw));
+
 	float gloss = clamp(mt.g + (1.0 - mt.a) * aero_gloss * cover, 0.0, 1.0);
 	vec3 l = normalize(L_DIR);
 	vec3 v = normalize(vec3(VIEW.x, -VIEW.y, VIEW.z));
@@ -104,5 +107,5 @@ void fragment() {
 	float shin = mix(10.0, 160.0, gloss * gloss);
 	float spec = pow(max(dot(n, hv), 0.0), shin) * (shin + 8.0) / 25.0 * mix(0.004, 0.09, gloss);
 	float up = clamp(-n.y * 0.5 + 0.5, 0.0, 1.0);
-	ALBEDO = srgb(base * (SUN * nl * 0.72 * shade + SKY * (0.55 + 0.3 * up) * ao) + SUN * spec * shade + SKY * gloss * 0.05 * up * ao);
+	ALBEDO = srgb(base * (SUN * nl * 0.72 * shade * sun + SKY * (0.55 + 0.3 * up) * ao) + SUN * spec * shade * sun + SKY * gloss * 0.05 * up * ao);
 }

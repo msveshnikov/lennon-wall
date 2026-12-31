@@ -8,6 +8,6 @@ void vertex() {
 void fragment() {
 	float y = clamp(1.0 - (w.y - 1.0) / 13.0, 0.002, 0.998);
 	vec3 c = textureLod(pic, vec2(w.x / 26.0, y), 0.0).rgb;
-	c = mix(c, vec3(0.62, 0.74, 0.88), smoothstep(11.0, 15.0, w.y));
+	c = mix(c, vec3(0.60, 0.73, 0.89), smoothstep(11.0, 15.0, w.y));
 	ALBEDO = c;
 }

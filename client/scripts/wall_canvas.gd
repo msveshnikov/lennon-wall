@@ -57,6 +57,7 @@ var tiles := {}
 var actions: Array = []          # [номер, [мазки], время]
 var blank: ImageTexture
 var frame := 0
+var map_stale := false          # мини-карта ещё рисует холст, который мы только что отдали: без перерисовки там белое пятно
 var visible_keys := {}
 var loaded := 0
 var failed := 0
@@ -406,6 +407,7 @@ func _sleep(t: Tile) -> void:
 	if t.surf:
 		_release(t.surf)
 		t.surf = null
+		map_stale = map_stale or t.lod == 4
 		_live.erase(t)
 
 func _forget_pieces(t: Tile) -> void:

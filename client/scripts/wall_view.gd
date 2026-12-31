@@ -17,6 +17,7 @@ var screen := Vector2(1100, 720)
 var inset := Rect2(0, 0, 1100, 720)  # часть экрана, свободная от панелей
 var vel := Vector2.ZERO
 var dpr := 1.0
+var still := false              # листва замерла: снимки в проверках сравниваются по точкам
 var lod := 3
 var _cells: Array[MeshInstance3D] = []
 var _state: Array = []
@@ -177,6 +178,8 @@ func _street_material(shader: Shader) -> ShaderMaterial:
 	var m := ShaderMaterial.new()
 	m.shader = shader
 	m.set_shader_parameter("concrete", preload("res://assets/concrete.png"))
+	m.set_shader_parameter("leaf_shade", preload("res://assets/shade.png"))
+	m.set_shader_parameter("breeze", 0.0 if still else 1.0)
 	return m
 
 func wall_material() -> ShaderMaterial:
@@ -278,6 +281,7 @@ func _build_street() -> void:
 	gm.set_shader_parameter("stone", preload("res://assets/cobble.png"))
 	ground.material_override = gm
 	add_child(ground)
+	_build_leaves()
 	# Небо и листва
 	var back := MeshInstance3D.new()
 	back.mesh = _quad
@@ -288,3 +292,32 @@ func _build_street() -> void:
 	bm.set_shader_parameter("pic", preload("res://assets/backdrop.jpg"))
 	back.material_override = bm
 	add_child(back)
+
+## Опавшие листья: больше всего их намело к стене
+func _build_leaves() -> void:
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for q in [Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 0), Vector2(1, 1), Vector2(0, 1)]:
+		st.set_uv(q)
+		st.add_vertex(Vector3(q.x - 0.5, 0, q.y - 0.5))
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.use_custom_data = true
+	mm.mesh = st.commit()
+	mm.instance_count = 1700
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 12
+	for i in mm.instance_count:
+		var z := 0.05 - log(rng.randf_range(0.02, 1.0)) * 0.38 if i % 5 < 3 else rng.randf_range(0.2, 13.0)
+		var x := rng.randf_range(-9.0, 29.0)
+		if i % 5 < 3 and sin(x * 1.3) + sin(x * 0.47 + 2.0) < rng.randf_range(-1.6, 1.2):   # кучками
+			z += rng.randf_range(0.3, 2.0)
+		var s := rng.randf_range(0.15, 0.27)
+		var b := Basis(Vector3.UP, rng.randf() * TAU) * Basis(Vector3.RIGHT, rng.randfn(0, 0.22)) * Basis(Vector3.BACK, rng.randfn(0, 0.22))
+		mm.set_instance_transform(i, Transform3D(b.scaled(Vector3(s, s, s)), Vector3(x, 0.012 + rng.randf() * 0.02 + 0.02 * exp(-z * 3.0), z)))
+		mm.set_instance_custom_data(i, Color(rng.randi() % 4, rng.randf_range(0.65, 1.15), 0, 0))
+	var mi := MultiMeshInstance3D.new()
+	mi.multimesh = mm
+	mi.material_override = _street_material(preload("res://shaders/leaf.gdshader"))
+	mi.material_override.set_shader_parameter("pic", preload("res://assets/leaves.png"))
+	add_child(mi)

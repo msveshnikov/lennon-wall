@@ -44,12 +44,16 @@ s, k = re.subn(r"(<canvas id=\"canvas\"[^>]*>).*?(</canvas>)", lambda m: f"{m[1]
 BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build/base/")
 tag = " ".join(f'data-{q}="{hashlib.sha256(open(f"{BASE}pack_{q}.bin", "rb").read()).hexdigest()[:12]}"' for q in ("far", "1", "0"))
 CURTAIN = f'''<!-- curtain --><style>
-#curtain {{ position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; background: #9c9994; color: #1f1a16; font: 17px/1.4 system-ui, sans-serif; text-align: center; transition: opacity .35s; }}
-#curtain b {{ font-size: clamp(28px, 7vw, 44px); line-height: 1.1; }}
-#curtain-line {{ width: min(300px, 70vw); height: 6px; border-radius: 3px; background: #0003; overflow: hidden; }}
-#curtain-bar {{ width: 100%; height: 100%; background: #b3202a; transform: scaleX(0); transform-origin: left; }}
+#curtain {{ position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; color: #fff6e6; font: 600 17px/1.4 system-ui, sans-serif; text-align: center; transition: opacity .35s; text-shadow: 0 1px 3px #0008;
+  background: repeating-linear-gradient(90deg, #0004 0 2px, #0000 2px 25vmax), repeating-linear-gradient(0deg, #0004 0 2px, #0000 2px 12.5vmax), radial-gradient(120% 90% at 20% 0, #8d8982, #55504a 80%); }}
+#curtain svg {{ width: 104px; height: 150px; filter: drop-shadow(0 6px 10px #0006); animation: shake 1.6s ease-in-out infinite; transform-origin: 50% 80%; }}
+@keyframes shake {{ 0%, 55%, 100% {{ transform: rotate(0); }} 62%, 78%, 94% {{ transform: rotate(-9deg) translateY(-5px); }} 70%, 86% {{ transform: rotate(9deg) translateY(4px); }} }}
+@media (prefers-reduced-motion: reduce) {{ #curtain svg {{ animation: none; }} }}
+#curtain b {{ font-size: clamp(30px, 8vw, 48px); line-height: 1.1; font-weight: 800; }}
+#curtain-line {{ width: min(300px, 70vw); height: 12px; border-radius: 6px; background: #0007; padding: 3px; box-sizing: border-box; overflow: hidden; }}
+#curtain-bar {{ width: 100%; height: 100%; border-radius: 3px; background: #d8232f; transform: scaleX(0); transform-origin: left; }}
 #status-progress {{ opacity: 0; }}
-</style><div id="curtain" role="status"><b id="curtain-name">{NAME}</b><div id="curtain-line"><div id="curtain-bar"></div></div><span id="curtain-text"></span></div>
+</style><div id="curtain" role="status"><svg viewBox="0 0 70 100" aria-hidden="true"><rect x="28" y="2" width="14" height="9" rx="2" fill="#d8232f"/><rect x="26" y="11" width="18" height="8" fill="#ece7da"/><path d="M13 32q0-9 13-13h18q13 4 13 13z" fill="#aeb4bb"/><rect x="12" y="32" width="46" height="64" rx="4" fill="#c9ced3"/><rect x="12" y="37" width="46" height="46" fill="#d8232f"/><path d="M35 76C21 66 19 61 19 55a8 8 0 0 1 16-3a8 8 0 0 1 16 3c0 6-2 11-16 21z" fill="#fff6e6"/><rect x="17" y="32" width="6" height="64" fill="#fff" opacity=".35"/><rect x="50" y="32" width="8" height="64" fill="#000" opacity=".18"/></svg><b id="curtain-name">{NAME}</b><div id="curtain-line"><div id="curtain-bar"></div></div><span id="curtain-text"></span></div>
 <!-- /curtain -->'''
 s = re.sub(r"<!-- curtain -->.*?<!-- /curtain -->\n?|<script src=\"(?:load|sound).js\"[^>]*></script>\n?", "", s, flags=re.S)
 s, c1 = re.subn(r'(?=<div id="status">)', lambda m: CURTAIN + "\n", s, count=1)

@@ -132,6 +132,9 @@ func _ready() -> void:
 			ui.sound_on = bool(sound.isOn())
 		canvas.use_loader(js_tiles)
 		canvas.hurry = js_tiles != null
+	var query := str(JavaScriptBridge.eval("location.search", true)) if OS.has_feature("web") else " ".join(OS.get_cmdline_user_args())
+	no_scale = query.contains("noscale")
+	view.still = no_scale
 	view.canvas = canvas
 	add_child(view)
 	add_child(card)
@@ -164,8 +167,6 @@ func _ready() -> void:
 	canvas.warm_up()
 	net.report({"t": "device", "stage": 2, "gpu": RenderingServer.get_video_adapter_name(), "px": [view.screen.x, view.screen.y], "scale": view.dpr,
 		"touch": ui.touch, "os2": "android" if OS.has_feature("web_android") else ("ios" if OS.has_feature("web_ios") else "pc")})
-	var query := str(JavaScriptBridge.eval("location.search", true)) if OS.has_feature("web") else " ".join(OS.get_cmdline_user_args())
-	no_scale = query.contains("noscale")
 	tell_state = query.contains("state")
 	if query.contains("autotest"):
 		autotest = load("res://scripts/autotest.gd").new()
@@ -901,6 +902,9 @@ func _process(dt: float) -> void:
 	var mr := Rect2(r.position / w, r.size / w)
 	if mr != ui.map_view:
 		ui.refresh_map(mr)
+	if canvas.map_stale:
+		canvas.map_stale = false
+		ui.refresh_map_paint()
 	if map_t > 0.5:
 		map_t = 0.0
 		ui.refresh_map_paint()
@@ -924,7 +928,7 @@ func _run_curtain(dt: float) -> void:
 	if curtain_n >= 3 or (curtain_f > WallCanvas.LODS + 1 and curtain_ft > 0.7) or (placed and curtain_t > 20.0 and canvas.known):
 		js_tiles.show()
 		js_tiles = null
-		if page.first("seen"):
+		if not no_scale and page.first("seen"):
 			ui.hint(ui.t.hello1 if ui.touch else ui.t.hello0, 7.0)
 		canvas.hurry = false
 	elif not net.online and curtain_t > 6.0:

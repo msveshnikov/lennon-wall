@@ -17,8 +17,9 @@ void fragment() {
 	float nl = max(dot(n, l), 0.0);
 	float v = texture(concrete, w.xz * 0.07).r - 0.655;
 	float wall = 0.45 + 0.55 * smoothstep(0.0, 0.9, w.z);
+	float sun = 1.0 - 0.5 * leaf_shadow(w.xz + vec2(1.7, 0.0));
 	float far = 1.0 - 0.45 * smoothstep(3.0, 26.0, w.z);
 	vec3 hv = normalize(l + normalize((INV_VIEW_MATRIX * vec4(VIEW, 0.0)).xyz));
 	float sp = pow(max(dot(n, hv), 0.0), 24.0) * 0.10 * c.a;
-	ALBEDO = srgb((lin(c.rgb * (1.15 + v * 2.0)) * (SUN * nl * 1.25 + SKY * 0.8) + SUN * sp) * wall * far);
+	ALBEDO = srgb((lin(c.rgb * (1.32 + v * 2.0)) * (SUN * nl * 1.25 * sun + SKY * 0.8) + SUN * sp * sun) * wall * far);
 }

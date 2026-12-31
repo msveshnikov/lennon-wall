@@ -89,38 +89,4 @@ for x0,y0,a,n in [(6.4,0.05,80,34),(13.05,4.95,-100,26),(16.6,0.1,96,20),(2.1,4.
 d=cv2.distanceTransform(cr,cv2.DIST_L2,5)/409.6; d=cv2.resize(d,(W,H),interpolation=cv2.INTER_AREA)
 Image.fromarray(np.round(np.clip(np.dstack([st,wm,d/0.08,0.5+0.16*fnoise(H,W,34,34)]),0,1)*255).astype(np.uint8),'RGBA').save(C+'assets/macro.png')
 
-# ---- брусчатка 2 x 2 м, 1024 px, бесшовная: RGB, A высота. Ряды тёсаного камня 10 см, со сдвигом, листья
-N=1024; col=np.zeros((N,N,3)); ht=np.zeros((N,N)); yy,xx=np.mgrid[0:N,0:N].astype(float)
-wx=xx+3*fnoise(N,N,18,18); wy=yy+3*fnoise(N,N,18,18); rows=18; rh=N/rows
-ri=np.floor(wy/rh); cols=16; cw=N/cols; sh=(ri%2)*cw/2; ci=np.floor((wx+sh)/cw)
-fx=((wx+sh)/cw-ci-.5)*2; fy=(wy/rh-ri-.5)*2; rid=((ri%rows)*37+(ci%cols)).astype(int)
-tone=rng.uniform(.75,1.2,2000)[rid]; hue=rng.normal(0,.02,2000)[rid]; e=(np.abs(fx)**5+np.abs(fy)**5)**(1/5.)
-top=np.clip((0.93-e)/0.22,0,1); top=top*top*(3-2*top); f1=fnoise(N,N,1.2,1.2); f2=fnoise(N,N,7,7)
-ht=0.1+0.75*top+0.03*f1*top+0.05*f2*top; b=(0.12+0.27*top*tone)*(1+.10*f1+.07*f2); col=np.dstack([b*(1.02+hue),b,b*(1.0-hue)])
-for _ in range(46):                      # листья платана
-    cx,cy=rng.uniform(0,N,2); s=rng.uniform(13,26); a0=rng.uniform(0,6.28); K=int(s*1.3); ix=(np.arange(-K,K+1)+int(cx))%N; iy=(np.arange(-K,K+1)+int(cy))%N
-    gx,gy=np.meshgrid(np.arange(-K,K+1),np.arange(-K,K+1)); t=np.arctan2(gy,gx)-a0; r=np.hypot(gx,gy)
-    lim=s*(.55+.42*np.abs(np.cos(2.5*t))**1.4)*(1-.35*(np.cos(t)<-.86)); m=np.clip((lim-r)/1.5,0,1); vein=1-.25*(np.abs(np.sin(2.5*t))<.10)
-    c=np.array([[.52,.33,.12],[.60,.42,.14],[.42,.24,.10],[.50,.44,.17]][rng.integers(4)])*rng.uniform(.65,1.05); sel=np.ix_(iy,ix)
-    col[sel]=col[sel]*(1-m[...,None])+c*m[...,None]*vein[...,None]*(1+.08*f1[sel])[...,None]; ht[sel]=ht[sel]*(1-m)+m*(.93+.04*np.cos(5*t))
-Image.fromarray(np.round(np.clip(np.dstack([col,ht]),0,1)*255).astype(np.uint8),'RGBA').save(C+'assets/cobble.png')
-
-# ---- фон: небо и листва не в фокусе, 2048 x 1024, по x бесшовный
-H,W=1024,2048; r2=np.random.default_rng(7); g=np.linspace(0,1,H)[:,None,None]
-im=(np.array([.62,.74,.88])*(1-g)+np.array([.90,.92,.92])*g)*np.ones((H,W,1)); im=im.astype(np.float32)
-def disc(img,cx,cy,rad,c,al):
-    for ox in(-W,0,W): 
-        if -rad<cx+ox<W+rad:
-            o=img.copy() if 0 else None; cv2.circle(img,(int(cx+ox),int(cy)),int(rad),tuple(map(float,c)),-1,cv2.LINE_AA)
-dens=eq(fnoise(H,W,70,120,r2)); lv=np.array([[.16,.22,.08],[.27,.34,.11],[.42,.46,.15],[.56,.52,.18],[.62,.46,.16],[.10,.14,.06]])
-for layer in range(3):
-    for x0,w0 in [(260,46),(980,60),(1560,40)] if layer==1 else []:
-        pts=[(x0+w0*np.sin(t*2.2)+t*40,H-t*H) for t in np.linspace(0,1,14)]
-        for p,q in zip(pts,pts[1:]): cv2.line(im,tuple(map(int,p)),tuple(map(int,q)),(.20,.17,.13),w0,cv2.LINE_AA)
-        for s in(-1,1): cv2.line(im,tuple(map(int,pts[6])),(int(x0+s*330),60),(.18,.15,.12),w0//2,cv2.LINE_AA)
-    for _ in range(5200):
-        cx,cy=r2.uniform(0,W),r2.uniform(0,H); lim=.50-.30*(cy/H)
-        if dens[int(cy),int(cx)]<lim+.12*(2-layer)-.1: continue
-        c=lv[r2.integers(6)]*(.55+.22*layer)*r2.uniform(.75,1.25); disc(im,cx,cy,r2.uniform(5,15),c,1)
-im=cv2.GaussianBlur(np.hstack([im[:,-64:],im,im[:,:64]]),(0,0),7)[:,64:-64]
-Image.fromarray((im.clip(0,1)*255).astype(np.uint8)).resize((1024,512),Image.LANCZOS).save(C+'assets/backdrop.jpg',quality=88)
+# Мостовая: tools/make_cobble.py. Деревья за стеной и листья: assets/blender/trees.py
