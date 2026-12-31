@@ -1,6 +1,6 @@
 'use strict';
-/* Стена Леннона, этап 2: одна стена на всех. Этот поток держит связь, проверяет мазки, ведёт журнал и раздаёт порции;
- * рисует и публикует плитки painter.js. Журнал: store.js.
+/* Стена Леннона, одна на всех. Этот поток держит связь, проверяет мазки, ведёт журнал и раздаёт порции;
+ * рисует и публикует плитки painter.js. Журнал: store.js. Страница модератора: admin.js, поиск для неё: desk.js.
  *
  * Сообщения двоичные, little-endian. Координаты: 1/8 px стены. seq: общий порядок краски.
  * К серверу:
@@ -11,6 +11,7 @@
  *   5 report  JSON: замеры клиента, только в журнал службы
  *   6 view    u16 x0, y0, x1, y1 (px), u8 уровень
  *   7 undo    u8 n, n * u32 мазок (номер на сервере)
+ *   8 flag    u8 причина, i32 x, i32 y: жалоба на верхний мазок в этой точке
  * К клиенту:
  *   101 welcome  16 байт ключа, u32 seq, u16 плиток, по уровням, строкам и столбцам: u32 v, u32 a
  *   102 ack      u16 мазок, u16 порция, u32 seq
@@ -23,6 +24,9 @@
  *   109 undone   u32 мазок, u32 seq
  *   110 presence u8 n, n * (u16 x, u16 y) px: где сейчас рисуют другие
  *   111 kept     u32 мазок: отменить нельзя, поздно или не ваш
+ *   112 flagged  u8: 0 принята, 1 здесь только начальный рисунок, 2 слишком много жалоб
+ *   114 placed   всё, что уже нарисовано в первом виде, отправлено: можно показывать стену
+ *   113 mute     u8: 0 рисовать можно, 1 бан, 2 с этого адреса новым людям пока нельзя
  * МАЗОК, 28 байт: u8 инструмент, u8 вариант, u8 краска, u8 r, g, b, u16 радиус, u32 seed, u16 угол, u8 зеркало,
  *   u8 трафарет (0 нет), i32 x, i32 y (центр), u16 угол, u16 сторона (px)
  * Плитки по HTTP: /wall/tiles/{стена}/{уровень}/{x}_{y}_{v}_{c|m}.webp; v = 0: начальный рисунок, /wall/base/...
@@ -34,6 +38,7 @@ const crypto = require('crypto');
 const { Worker } = require('worker_threads');
 const { WebSocketServer } = require('ws');
 const { Store, tileId, tileXY } = require('./store.js');
+const createAdmin = require('./admin.js');
 const { NX, NY, LODS, T, W, H, reach, tilesOf } = require('./geometry.js');
 
 const env = (k, d) => (process.env[k] === undefined ? d : +process.env[k]);
@@ -43,6 +48,8 @@ const PROTO = 2, WALL = 1, KEEP_MS = env('KEEP_MS', 3600e3), FLUSH_MS = 200;
 const LIMIT = {
   sessions: 300, perIp: 20, newPerHour: 60,       // подключения; новых людей с одного адреса в час
   open: 12, points: 64, pointsPerStroke: 20000, margin: 400 * 8, step: 4000 * 8,
+  flags: 10, flagsPerIp: 30, reasons: 5,          // жалоб за подключение; с адреса в час
+  holdMs: 3600e3,                                 // после бана новые люди с того же адреса смотрят, но не рисуют
   undoMs: 65e3,                                   // клиент даёт 60 секунд
   // Вёдра с жетонами: в секунду. Превышение не ошибка, а очередь: после обрыва связи порции приходят разом
   chunk: 70, point: 600, hold: 80, area: 1.6e6, splat: 0.6, undo: 2,
@@ -56,6 +63,8 @@ fs.mkdirSync(DATA + '/snap', { recursive: true });
 const store = new Store(DATA + '/wall.db', WALL);
 const painter = new Worker(path.join(__dirname, 'painter.js'), { workerData: { data: DATA, publishMs: env('PUBLISH_MS', 3000), snapChunks: env('SNAP_CHUNKS', 50) } });
 const fatal = (e) => { log({ ev: 'fatal', e: String(e && e.stack || e) }); process.exit(1); }; // systemd поднимет заново, журнал на диске
+const desk = new Worker(path.join(__dirname, 'desk.js'), { workerData: { data: DATA, wall: WALL } });
+desk.on('error', fatal);
 painter.on('error', fatal);
 painter.on('exit', () => { if (!closing) fatal('поток отрисовки остановился'); });
 
@@ -64,16 +73,20 @@ let closing = false, ready = false, seq = 0, strokeId = 0;
 const cur = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, () => ({ v: 0, a: 0 })));
 const sessions = new Set();
 const live = new Map();       // мазки, которые ещё не во всех опубликованных плитках: их получает каждый новый зритель места
-const undos = [];               // недавние отмены: снимок, снятый до того, как поток отрисовки узнал об отмене, негоден
-const perIp = new Map(), newTokens = new Map(), stale = new Map();
+const undos = [];               // недавние отмены и откаты: снимок, снятый до того, как поток отрисовки о них узнал, негоден
+const holds = new Map(), lastIp = new Map(); // адрес -> { until, user }; человек -> адрес. Адреса живут только в памяти
+const perIp = new Map(), newTokens = new Map(), flagsBy = new Map(), stale = new Map();
 
 {
   const s = store.load();
   // Запас: если последние порции пропали при сбое, их номера не должны достаться другим, адреса плиток вечные
   seq = s.seq + (s.seq ? 1000 : 0); strokeId = s.stroke;
   for (const t of s.tiles) { const q = tileXY(t.tile); cur[q.lod][q.y * NX[q.lod] + q.x] = { v: t.v, a: t.a }; }
-  const last = s.last.map((t) => ({ ...tileXY(t.tile), seq: t.seq }));
-  painter.postMessage({ op: 'load', seq, tiles: s.tiles.map((t) => ({ ...tileXY(t.tile), v: t.v, a: t.a })), last, plans: s.last.map((t) => store.plan(t.tile)) });
+  const last = s.last.map((t) => ({ ...tileXY(t.tile), tile: t.tile, seq: t.seq }));
+  painter.postMessage({ op: 'load', seq, tiles: s.tiles.map((t) => {
+    const q = tileXY(t.tile), there = !t.v || ['c', 'm'].every((c) => fs.existsSync(`${DATA}/tiles/${WALL}/${q.lod}/${q.x}_${q.y}_${t.v}_${c}.webp`));
+    return { ...q, v: t.v, a: there ? t.a : 0 }; // файла нет: собрать заново
+  }), last });
 }
 
 // ---------- сообщения клиенту ----------
@@ -115,17 +128,21 @@ function spread(st, msg, box) {
   }
 }
 /** Мазок целиком виден в опубликованных плитках: в памяти он больше не нужен */
+const newest = (st) => { // самая отставшая опубликованная плитка над мазком, на всех уровнях
+  let a = Infinity;
+  for (const k of st.tiles) for (let l = 0; l < LODS; l++) a = Math.min(a, cur[l][((k >> 8) >> l) * NX[l] + ((k & 255) >> l)].a);
+  return a;
+};
 function retire() {
   for (const st of live.values()) {
     if (st.open) continue;
-    let ok = true;
-    for (const k of st.tiles) if (cur[0][(k >> 8) * NX[0] + (k & 255)].a < st.last) { ok = false; break; }
-    if (ok) { live.delete(st.id); for (const s of sessions) s.known.delete(st.id); }
+    if (newest(st) >= st.last) { live.delete(st.id); for (const s of sessions) s.known.delete(st.id); }
   }
 }
 
 painter.on('message', (m) => {
-  if (m.op === 'ready') { ready = true; server.listen(PORT, HOST, () => log({ ev: 'start', port: PORT, seq, loadMs: m.ms })); return; }
+  if (m.op === 'ready') { ready = true; server.listen(PORT, HOST, () => log({ ev: 'start', port: PORT, seq, loadMs: m.ms, later: m.later || undefined })); return; }
+  if (m.op === 'more') { store.flush(); return painter.postMessage({ op: 'redo', seq: ++seq }); } // большой откат идёт частями
   if (m.op !== 'published') return;
   const fresh = m.list.filter((t) => t.a >= cur[t.l][t.y * NX[t.l] + t.x].a);
   for (const t of fresh) {
@@ -137,7 +154,7 @@ painter.on('message', (m) => {
   store.published(fresh);
   for (const q of m.snaps) {
     const id = tileId(WALL, 0, q.x, q.y);
-    if (undos.some((u) => u.tiles.has(id) && q.seq >= u.first && q.seq < u.seq)) fs.rm(`${DATA}/snap/${q.x}_${q.y}_${q.seq}.z`, () => {});
+    if (undos.some((u) => u.tiles.get(id) <= q.seq && q.seq < u.seq)) fs.rm(`${DATA}/snap/${q.x}_${q.y}_${q.seq}.z`, () => {});
     else store.checkpoint(id, q.seq, 200);
   }
   if (fresh.length) { const b = tilesMsg(fresh); for (const s of sessions) if (s.ready) send(s, b); }
@@ -186,16 +203,55 @@ function undo(s, id) {
   store.flush();
   const q = store.q.own.get(id), st = live.get(id);
   if (!q || q.user !== s.user || q.hidden || q.first === null || Date.now() - q.last > LIMIT.undoMs) return send(s, say(111, 4, (b) => b.writeUInt32LE(id, 1)));
-  if (st) { finish(st); live.delete(id); }
+  roll([id], true);
+}
+/** Спрятать мазки или вернуть спрятанные. more: что записать в журнал вместе с этим. Возвращает seq */
+function roll(ids, hide, more) {
+  const told = [];
+  for (const id of ids) {
+    const st = live.get(id);
+    if (st) { if (st.n) finish(st); else st.open = false; live.delete(id); }
+    if (hide && (st || ids.length === 1)) told.push(id); // остальных у клиентов уже нет отдельно от плиток
+  }
   seq++;
-  const { tiles, bad } = store.hide(id, q.first, seq);
-  undos.push({ first: q.first, seq, tiles: new Set(tiles) });
+  const { tiles, bad } = store.change(ids, hide ? seq : 0, seq, more);
+  undos.push({ seq, tiles });
   if (undos.length > 200) undos.shift();
   for (const [t, a] of bad) { const k = tileXY(t); fs.rm(`${DATA}/snap/${k.x}_${k.y}_${a}.z`, () => {}); }
-  painter.postMessage({ op: 'undo', seq, plans: tiles.map((t) => store.plan(t)) });
-  const b = say(109, 8, (d) => { d.writeUInt32LE(id, 1); d.writeUInt32LE(seq, 5); });
-  for (const c of sessions) { c.known.delete(id); if (c.ready) send(c, b); }
+  painter.postMessage({ op: 'undo', seq, tiles: [...tiles.keys()] });
+  for (const id of told) {
+    const b = say(109, 8, (d) => { d.writeUInt32LE(id, 1); d.writeUInt32LE(seq, 5); });
+    for (const c of sessions) { c.known.delete(id); if (c.ready) send(c, b); }
+  }
+  return seq;
 }
+
+// ---------- бан и жалобы ----------
+/** 0 можно рисовать, 1 бан, 2 новый человек с адреса, где недавно забанили */
+const muted = (s) => (s.ban ? 1 : !s.user && holds.get(s.ip)?.until > Date.now() ? 2 : 0);
+function tell(s) { const m = muted(s); if (s.ready && m !== s.told) { s.told = m; send(s, Buffer.from([113, m])); } }
+function setBan(user, on) {
+  if (on) {
+    const ips = [...sessions].filter((s) => s.user === user).map((s) => s.ip).concat(lastIp.get(user) || []);
+    for (const ip of ips) holds.set(ip, { until: Date.now() + LIMIT.holdMs, user });
+  } else for (const [ip, h] of holds) if (h.user === user) holds.delete(ip);
+  for (const s of sessions) { if (s.user === user) s.ban = on; tell(s); }
+}
+async function flag(s, reason, x, y) {
+  const n = flagsBy.get(s.ip) || 0, say_ = (c) => send(s, Buffer.from([112, c]));
+  if (s.flags >= LIMIT.flags || n >= LIMIT.flagsPerIp) return say_(2);
+  s.flags++; flagsBy.set(s.ip, n + 1);
+  store.flush();
+  const id = await admin.ask('top', { x, y });
+  if (!id || !store.q.visible.get(id)) return say_(1);
+  if (!s.flagged.has(id) && !(s.user && store.q.reported.get(id, s.user))) {
+    s.flagged.add(id);
+    store.later((q) => q.report.run(id, s.user, reason, x >> 3, y >> 3, Date.now()));
+    log({ ev: 'flag', stroke: id, reason });
+  }
+  say_(0);
+}
+const admin = createAdmin({ store, data: DATA, desk, roll, setBan, log, state: () => ({ seq, people: sessions.size, tiles: cur.map((r) => r.map((t) => t.v)) }) });
 
 // ---------- приём ----------
 /** Ведро с жетонами, запас на 3 секунды. Можно уйти в долг, тогда следующее сообщение ждёт */
@@ -235,15 +291,17 @@ function onMessage(s, b) {
       s.token = token; s.hash = hash; s.user = u ? u.id : 0; s.ban = !!(u && u.ban); // человек попадает в базу с первым мазком
       if (u) store.seen(u.id);
       s.ready = true;
-      return welcome(s);
+      welcome(s);
+      return tell(s);
     }
     case 2: {
       const p = b.length === 2 + 1 + SIZE ? stroke(b, 3) : null, local = b.length > 2 ? b.readUInt16LE(1) : 0;
       if (!p) return reject(s, 'bad stroke');
-      if (s.ban) return reject(s, 'ban');
+      if (muted(s)) return reject(s, 'ban');
       if (s.strokes.size >= LIMIT.open || s.strokes.has(local)) return reject(s, 'too many strokes');
       if (p.tool === 5) spend(s, 'splat', 1);
       if (!s.user) s.user = store.addUser(s.hash);
+      lastIp.set(s.user, s.ip);
       const id = ++strokeId, begin = Buffer.alloc(5 + SIZE);
       begin[0] = 105; begin.writeUInt32LE(id, 1); b.copy(begin, 5, 3);
       const st = { id, s: p, by: s, open: true, begin, log: [], tail: [], tiles: new Set(), box: [Infinity, Infinity, -Infinity, -Infinity], n: 0, last: 0 };
@@ -291,7 +349,10 @@ function onMessage(s, b) {
       if (b.length !== 10 || b[9] >= LODS) return reject(s, 'bad view');
       s.view = [b.readUInt16LE(1) - T, b.readUInt16LE(3) - T, b.readUInt16LE(5) + T, b.readUInt16LE(7) + T]; // запас в одну плитку
       s.far = b[9] > 2; // издалека хватает обновлений мелких плиток
-      for (const st of live.values()) if (st.by !== s && !s.known.has(st.id) && st.log.length && sees(s, st.box)) whole(s, st);
+      // Первый вид и издалека получает недорисованное: никто не должен увидеть стену без уже сделанных мазков
+      const first = !s.placed;
+      for (const st of first ? [...live.values()].slice(-120) : live.values()) if (st.by !== s && !s.known.has(st.id) && st.log.length && (first ? hits(st.box, s.view) : sees(s, st.box))) whole(s, st);
+      if (first) { s.placed = true; send(s, Buffer.from([114])); }
       return;
     }
     case 7: {
@@ -299,6 +360,13 @@ function onMessage(s, b) {
       if (n < 1 || n > LIMIT.open || b.length !== 2 + n * 4) return reject(s, 'bad undo');
       spend(s, 'undo', 1);
       for (let i = 0; i < n; i++) undo(s, b.readUInt32LE(2 + i * 4));
+      return;
+    }
+    case 8: {
+      if (b.length !== 10 || b[1] >= LIMIT.reasons) return reject(s, 'bad flag');
+      const x = b.readInt32LE(2), y = b.readInt32LE(6);
+      if (x < 0 || y < 0 || x >= W * 8 || y >= H * 8) return reject(s, 'bad flag');
+      flag(s, b[1], x, y).catch(fatal);
       return;
     }
     default: return reject(s, 'bad message');
@@ -309,6 +377,12 @@ function onMessage(s, b) {
 const TILE = new RegExp(`^/wall/tiles/${WALL}/([0-${LODS - 1}])/(\\d+_\\d+_\\d+)_([cm])\\.webp$`);
 const server = http.createServer((req, res) => {
   const m = TILE.exec(req.url);
+  if (req.url === `/wall/tiles/${WALL}/table`) { // версии всех плиток, как в welcome: страница качает стену, пока грузится игра
+    const all = cur.flat(), b = Buffer.alloc(all.length * 8);
+    all.forEach((t, i) => { b.writeUInt32LE(t.v, i * 8); b.writeUInt32LE(t.a, i * 8 + 4); });
+    res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store' });
+    return res.end(b);
+  }
   if (m) {
     return fs.readFile(`${DATA}/tiles/${WALL}/${m[1]}/${m[2]}_${m[3]}.webp`, (e, d) => {
       if (e) { res.writeHead(404, { 'Cache-Control': 'no-store' }); return res.end(); }
@@ -316,6 +390,7 @@ const server = http.createServer((req, res) => {
       res.end(d);
     });
   }
+  if (/^\/wall\/admin(\/|\?|$)/.test(req.url)) return admin.handle(req, res);
   res.writeHead(req.url === '/wall/health' ? 200 : 404, { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' });
   res.end(req.url === '/wall/health' ? `ok ${sessions.size}` : 'not found');
 });
@@ -326,7 +401,7 @@ wss.on('connection', (ws, req) => {
   if (closing || sessions.size >= LIMIT.sessions || mine >= LIMIT.perIp) return ws.close(1013, 'busy');
   perIp.set(ip, mine + 1);
   const s = { id: crypto.randomBytes(3).toString('hex'), ws, ip, cc: req.headers['x-country-code'] || '', token: null, hash: null, user: 0, ban: false, ready: false, dead: false,
-    view: null, far: true, known: new Set(), strokes: new Map(), queue: [], wait: 0, timer: null, bucket: {}, seen: Date.now(), alive: true, reports: 0, pos: null, painted: 0, around: 0 };
+    view: null, far: true, known: new Set(), strokes: new Map(), queue: [], wait: 0, timer: null, bucket: {}, seen: Date.now(), alive: true, reports: 0, flags: 0, flagged: new Set(), told: 0, placed: false, pos: null, painted: 0, around: 0 };
   sessions.add(s);
   ws.on('message', (d, bin) => { if (bin && !s.dead) { s.queue.push(d); drain(s); } });
   ws.on('pong', () => { s.alive = true; });
@@ -355,9 +430,12 @@ setInterval(() => { // где рисуют другие
   }
 }, 400);
 setInterval(() => { // мёртвые подключения
-  for (const s of sessions) { if (!s.alive) { s.ws.terminate(); continue; } s.alive = false; s.ws.ping(); }
+  for (const s of sessions) { if (!s.alive) { s.ws.terminate(); continue; } s.alive = false; s.ws.ping(); tell(s); }
 }, 30e3);
-setInterval(() => newTokens.clear(), 3600e3);
+setInterval(() => {
+  newTokens.clear(); flagsBy.clear(); if (lastIp.size > 20000) lastIp.clear();
+  for (const [ip, h] of holds) if (h.until < Date.now()) holds.delete(ip);
+}, 3600e3);
 setInterval(() => {
   if (stat.files) log({ ev: 'tiles', files: stat.files, mb: +(stat.kb / 1e3).toFixed(1), paintMs: Math.round(stat.busyMs), slowestMs: stat.encodeMs, people: sessions.size, live: live.size, seq });
   Object.assign(stat, { files: 0, kb: 0, encodeMs: 0, busyMs: 0 });

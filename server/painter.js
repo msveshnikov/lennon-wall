@@ -10,6 +10,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { createRenderer } = require('./renderer.js');
 const { NX, NY, LODS, T } = require('./geometry.js');
+const { Plans, tileXY } = require('./store.js');
 
 const at = (...c) => c.map((p) => path.join(__dirname, p)).find((p) => fs.existsSync(p));
 const { data, publishMs, snapChunks } = workerData;
@@ -17,9 +18,10 @@ const R = createRenderer(at('shared', '../client/shared'), at('wall_renderer.was
 const PLANE = T * T * 4, FINE = 2; // уровни мельче FINE сжимаются с потерями
 
 const wall = NX.map((nx, l) => R.newCanvas(0, 0, nx, NY[l]));
-const info = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, (_, i) => ({ l, x: i % nx, y: Math.floor(i / nx), v: 0, a: 0, hash: null, last: 0, dirty: false, since: 0, at: 0, moved: false, chunks: 0 })));
+const info = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, (_, i) => ({ l, x: i % nx, y: Math.floor(i / nx), v: 0, a: 0, hash: null, last: 0, dirty: false, since: 0, at: 0, moved: false, chunks: 0, file: null })));
 const tile = (l, x, y) => info[l][y * NX[l] + x];
-let applied = 0, busyMs = 0;
+let applied = 0, busyMs = 0, rush = false, plans, asked = false;
+const stale = new Set(), blocked = new Set(); // откат: номера плиток, которые ещё не собраны заново; плитки всех уровней, где они видны, их не публикуем
 
 // ---- снимки ----
 const snapFile = (x, y, seq) => (seq ? `${data}/snap/${x}_${y}_${seq}.z` : `${data}/zero/${x}_${y}.z`);
@@ -50,6 +52,27 @@ function rebuild(p) {
   const i = p.y * NX[0] + p.x;
   for (const w of [0, 1]) { const from = R.raw(c, w, 0); from.copy(R.mem(wall[0], w, i)); }
   R.free(c);
+}
+
+/** Собрать заново плитки из stale, не дольше budget мс: потом пусть лягут чужие порции. Журнал записан до seq включительно */
+function redo(seq, first, budget = 250) {
+  const until = Date.now() + budget;
+  for (const id of new Set([...first, ...stale])) {
+    if (!stale.delete(id)) continue;
+    const p = plans.plan(id, seq);
+    rebuild(p);
+    const t = tile(0, p.x, p.y);
+    t.moved = true; t.chunks = p.events.reduce((n, e) => n + (e.seq > p.from), 0);
+    touch(t, seq, true);
+    if (Date.now() > until) break;
+  }
+  blocked.clear();
+  for (const id of stale) {
+    const k = tileXY(id);
+    for (let l = 0; l < LODS; l++) for (let y = Math.max(k.y - 1, 0) >> l; y <= Math.min(k.y + 1, NY[0] - 1) >> l; y++) for (let x = Math.max(k.x - 1, 0) >> l; x <= Math.min(k.x + 1, NX[0] - 1) >> l; x++) blocked.add(tile(l, x, y));
+  }
+  if (stale.size && !asked) { asked = true; parentPort.postMessage({ op: 'more' }); }
+  rush = true;
 }
 
 // ---- что изменилось ----
@@ -97,23 +120,29 @@ function encode(file, how, px) {
 }
 
 // ---- публикация ----
-function publish(urgent = false) {
-  const now = Date.now();
-  if (backlog() > 60) return;
+const MAX_BACKLOG = 60;
+function publish() {
+  const now = Date.now(), urgent = rush;
+  if (backlog() > MAX_BACKLOG) return;
   const t0 = performance.now();
   lift();
+  rush = false;
   // При отмене важнее всего то, что видно на экране целиком, поэтому мелкие уровни вперёд
-  for (let i = 0; i < LODS; i++) {
+  let full = false;
+  for (let i = 0; i < LODS && !full; i++) {
     const l = urgent ? LODS - 1 - i : i;
     for (const t of info[l]) {
-      if (!t.dirty || now - t.at < (l < 3 ? publishMs : publishMs * 1.6) || now - t.since < Math.min(300, publishMs)) continue;
+      if (!t.dirty || (blocked.size && blocked.has(t)) || now - t.at < (l < 3 ? publishMs : publishMs * 1.6) || now - t.since < Math.min(300, publishMs)) continue;
+      if (backlog() > MAX_BACKLOG) { rush = urgent; full = true; break; } // большой откат: остальное в следующий раз, иначе память займут сотни плиток
       t.dirty = false; t.at = now;
       const h = R.pack(wall[l], t.x, t.y), was = t.hash;
       t.a = applied;
       if (h !== was) { t.hash = h; t.v = Math.max(t.last, t.v + 1); }
       const q = { l, x: t.x, y: t.y, v: t.v, a: t.a };
-      if (h === was) done.list.push(q);
-      else encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, l < FINE ? 100 : 190, R.packed()).then(([c, m]) => { done.list.push(q); done.files++; done.bytes += c + m; done.slowMs = Math.max(done.slowMs, Date.now() - now); });
+      // Картинка та же, но её файл ещё может сжиматься: объявить можно только то, что уже на диске
+      if (h === was) { if (t.file) t.file.then(() => done.list.push(q)); else done.list.push(q); } else {
+        const file = t.file = encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, l < FINE ? 100 : 190, R.packed()).then(([c, m]) => { done.list.push(q); done.files++; done.bytes += c + m; done.slowMs = Math.max(done.slowMs, Date.now() - now); if (t.file === file) t.file = null; });
+      }
       if (l === 0 && t.chunks >= snapChunks) done.snaps.push(saveSnap(t));
     }
   }
@@ -128,14 +157,30 @@ setInterval(() => {
   done = empty(); busyMs = 0;
 }, 60);
 
-parentPort.on('message', (m) => {
+/* Очередь своя, ломтями по 40 мс. Иначе Node разбирает всё накопленное за один присест, до тысячи порций и нескольких секунд,
+ * и всё это время не работают ни таймер публикации, ни трубы к кодировщикам: под нагрузкой плитки не выходили совсем. */
+let inbox = [], pumping = false;
+parentPort.on('message', (m) => { inbox.push(m); if (!pumping) { pumping = true; setImmediate(pump); } });
+function pump() {
+  const until = performance.now() + 40; let i = 0;
+  while (i < inbox.length && performance.now() < until) handle(inbox[i++]);
+  inbox = inbox.slice(i);
+  if (inbox.length) setImmediate(pump); else pumping = false;
+}
+function handle(m) {
   const t0 = performance.now();
   switch (m.op) {
-    case 'load': { // m.tiles: опубликованное, m.last: последние порции плиток, m.plans: плитки, у которых есть мазки
+    case 'load': { // m.tiles: опубликованное, m.last: последние порции плиток, у которых есть мазки
       applied = m.seq;
-      const planned = new Set(m.plans.map((p) => `${p.x}_${p.y}`));
+      plans = new Plans(`${data}/wall.db`);
+      const planned = new Set(m.last.map((p) => `${p.x}_${p.y}`));
       for (const t of info[0]) if (!planned.has(`${t.x}_${t.y}`)) loadSnap(wall[0], t.y * NX[0] + t.x, t.x, t.y, 0);
-      for (const p of m.plans) { rebuild(p); tile(0, p.x, p.y).chunks = p.events.reduce((n, e) => n + (e.seq > p.from), 0); }
+      for (const q of m.last) { // долгое доделаем на ходу, как большой откат: стена не должна молчать
+        if (performance.now() - t0 > 3000) { stale.add(q.tile); continue; }
+        const p = plans.plan(q.tile, m.seq);
+        rebuild(p);
+        tile(0, p.x, p.y).chunks = p.events.reduce((n, e) => n + (e.seq > p.from), 0);
+      }
       for (const q of m.tiles) { const t = tile(q.lod, q.x, q.y); t.v = q.v; t.a = q.a; }
       for (const q of m.last) tile(0, q.x, q.y).last = q.seq;
       for (const t of info[0]) t.moved = true;
@@ -145,7 +190,8 @@ parentPort.on('message', (m) => {
         t.dirty = t.last > t.a; t.since = t.at = 0;
         if (!t.dirty) t.hash = R.pack(wall[t.l], t.x, t.y);
       }
-      parentPort.postMessage({ op: 'ready', ms: Math.round(performance.now() - t0) });
+      parentPort.postMessage({ op: 'ready', ms: Math.round(performance.now() - t0), later: stale.size });
+      if (stale.size) redo(m.seq, [], 0);
       setInterval(() => publish(), Math.min(250, publishMs));
       return;
     }
@@ -155,11 +201,17 @@ parentPort.on('message', (m) => {
       if (m.pts) R.points(wall[0], m.pts, m.sid); else R.end(wall[0], m.sid);
       for (const k of m.tiles) { const t = tile(0, k & 255, k >> 8); t.moved = true; t.chunks++; touch(t, m.seq); }
       break;
-    case 'undo':
+    case 'undo': // и отмена, и откат, и возврат: m.tiles собрать заново
       applied = m.seq;
-      for (const p of m.plans) { rebuild(p); const t = tile(0, p.x, p.y); t.moved = true; t.chunks = p.events.length; touch(t, m.seq, true); }
-      publish(true);
+      for (const id of m.tiles) stale.add(id);
+      redo(m.seq, m.tiles);
+      publish();
+      break;
+    case 'redo': // продолжить откат
+      applied = m.seq; asked = false;
+      redo(m.seq, []);
+      publish();
       break;
   }
   busyMs += performance.now() - t0;
-});
+}

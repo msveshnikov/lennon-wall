@@ -266,11 +266,40 @@ fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &St
     let q1 = 1.0 - d.amount;
     let th = 1.1 * q1 * q1;
 
+    // Баллончик: сколько порций самое большее попадёт в пиксель на таком удалении от центра (по квадрату расстояния).
+    // Почти всегда меньше одной, и тогда решает случай: пустые пиксели отсеиваем до дорогого расчёта, на результат это не влияет
+    let mut most = [0.0f32; 65];
+    let ring = 64.0 / (r * r * cfg.spray_extent * cfg.spray_extent);
+    let far = r * r * cfg.spray_extent * cfg.spray_extent * 1.0001;
+    if s.tool == 0 {
+        for (i, m) in most.iter_mut().enumerate() {
+            let q2 = i as f32 / 64.0 * cfg.spray_extent * cfg.spray_extent;
+            *m = d.amount * (-fall * q2).exp() / cfg.spray_quant * 1.001 + 0.001;
+        }
+    }
+    let round = s.tool == 2 || s.tool == 3;
+    let rim = (r + 1.0) * (r + 1.0) * 1.0001;
+
     for j in y0..y1 {
         for i in x0..x1 {
             let (gx, gy) = (ox0 + i, oy0 + j);
             let ox = gx as f32 + 0.5 - d.x;
             let oy = gy as f32 + 0.5 - d.y;
+            let mut hs = 0;
+            if s.tool == 0 {
+                let q2 = ox * ox + oy * oy;
+                if q2 >= far {
+                    continue;
+                }
+                hs = hash(gx as u32, gy as u32, d.rnd);
+                if !has_drops && most[(q2 * ring * 0.9999) as usize] + (hs >> 16) as f32 / 65536.0 < 1.0 {
+                    continue;
+                }
+            } else if round && ox * ox + oy * oy > rim {
+                continue;
+            } else if (s.tool == 1 || s.tool == 4) && (oy * d.dx - ox * d.dy).abs() >= r * 1.0001 {
+                continue;
+            }
             let mut paint = cfg.paints[s.paint];
             let a: f32;
             let mut b = 1.0f32;
@@ -303,7 +332,6 @@ fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &St
                     if q >= cfg.spray_extent {
                         continue;
                     }
-                    let hs = hash(gx as u32, gy as u32, d.rnd);
                     let n = (hs >> 16) as f32 / 65536.0;
                     let mist = d.amount * (-fall * q * q).exp() * (1.0 - smoothstep(cfg.spray_extent * 0.7, cfg.spray_extent, q)) * mask;
                     // Случайное округление: в пиксель попадает либо заметная порция, либо ничего

@@ -11,7 +11,7 @@ if [ "${1:-}" = server ]; then
   mkdir -p ~/wall-server/shared ~/wall-data
   # Начальный рисунок сменить нельзя: на нём стоит весь журнал
   [ -d ~/wall-data/zero ] || cp -r build/zero ~/wall-data/zero
-  cp -r server/{server,store,painter,geometry,renderer}.js server/package.json server/node_modules ~/wall-server/
+  cp -r server/{server,store,painter,geometry,renderer,admin,desk,backup}.js server/admin server/package.json server/node_modules ~/wall-server/
   cp renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm ~/wall-server/
   cp --remove-destination encoder/target/release/wall-encoder ~/wall-server/
   cp client/shared/{stamps.png,brush_config.json} ~/wall-server/shared/
@@ -20,4 +20,4 @@ fi
 tools/build_web.sh
 rsync -a --delete --exclude manifest.json build/base/ $W/base/ && cp build/base/manifest.json $W/base/
 [ "${1:-}" = server ] && sudo systemctl restart wall-server
-cp build/web/{index.*,cover.jpg} $W/; rm -f $W/index.png
+cp build/web/{load.js,decode.js,decode.wasm,index.*,cover.jpg} $W/; rm -f $W/index.png

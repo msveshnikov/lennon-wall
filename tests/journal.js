@@ -4,8 +4,8 @@
  *  2. опубликованная стена обязана байт в байт совпасть с чистым проигрыванием журнала, все уровни;
  *  3. зритель, вошедший посреди мазка, получает все порции, которых нет в скачанных плитках.
  * node tests/journal.js <пустая папка> */
-const fs = require('fs'), path = require('path'), { spawn, spawnSync } = require('child_process'), zlib = require('zlib');
-const { Bot } = require('./bot.js'), { Store, tileId, tileXY } = require('../server/store.js'), { NX, NY, LODS, T } = require('../server/geometry.js'), { createRenderer } = require('../server/renderer.js');
+const fs = require('fs'), path = require('path'), { spawn } = require('child_process');
+const { Bot } = require('./bot.js'), { Store, tileXY } = require('../server/store.js'), { replay } = require('./replay.js');
 const dir = process.argv[2], PORT = 8196, wait = (ms) => new Promise((r) => setTimeout(r, ms));
 fs.rmSync(dir, { recursive: true, force: true }); fs.mkdirSync(dir, { recursive: true }); fs.symlinkSync(path.join(__dirname, '../build/zero'), dir + '/zero');
 let srv, bad = 0; const check = (ok, what) => { console.log(ok ? '  да ' : '  НЕТ', what); if (!ok) bad++; };
@@ -32,15 +32,25 @@ async function paint(b, n) {
     if (b.mayUndo && rnd(0, 1) < 0.35 && b.ids.has(l)) { b.undo([b.ids.get(l)]); b.undos = (b.undos || 0) + 1; }
   }
 }
+/** Дождаться, пока плитки учтут все порции журнала и 2 с ничего не меняется */
+const caught = async (b) => {
+  const db = new Store(dir + '/wall.db', 1), rows = db.db.prepare('SELECT tile, max(seq) m FROM tile_chunks GROUP BY tile').all().map((r) => [tileXY(r.tile), r.m]); db.close();
+  let was = '', still = 0;
+  for (let i = 0; i < 600; i++) {
+    await wait(100); const now = JSON.stringify([...b.tiles.values()].map((t) => [t.v, t.a])); still = now === was ? still + 1 : 0; was = now;
+    if (still >= 20 && rows.every(([k, m]) => b.tiles.get(`0/${k.x}_${k.y}`).a >= m)) return true;
+  }
+  return false;
+};
 (async () => {
   await up();
   const crew = Array.from({ length: 6 }, () => new Bot(PORT)); await Promise.all(crew.map((b) => b.ready));
   crew.forEach((b, i) => { b.mayUndo = i % 2 === 0; b.view(8000, 300, 9700, 1700, 0); });
-  let work = Promise.all(crew.map((b) => paint(b, 14)));
+  let work = Promise.all(crew.map((b) => paint(b, 24)));
   await wait(2600);
   // Вошедший посреди чужих мазков
   const guest = new Bot(PORT); await guest.ready; const seen = new Map([...guest.tiles].map(([k, t]) => [k, t.a])); guest.view(8000, 300, 9700, 1700, 0);
-  await wait(1500); const far = new Bot(PORT); await far.ready; far.view(0, 0, 10240, 2560, 4);
+  await wait(1500); const far = new Bot(PORT); await far.ready; far.view(0, 0, 10240, 2560, 4); await wait(400); const had = far.strokes.size;
   const other = new Bot(PORT); await other.ready; other.view(0, 0, 1000, 1000, 0);
   await wait(500); check(guest.around > 0, 'видно, где рисуют другие: ' + guest.around);
   await work; await wait(300);
@@ -54,34 +64,25 @@ async function paint(b, n) {
     db.close(); return [n, all];
   };
   const [n, all] = missing(); check(n === 0 && all > 100, `вошедший посреди мазка получил все порции новее своих плиток: ${all}, пропущено ${n}`);
-  check(far.strokes.size === 0 && [...far.tiles.values()].some((t) => t.v), 'издалека приходят только плитки'); check(other.strokes.size === 0, 'другому концу стены чужие порции не шлём');
+  check(far.placed && had > 0 && far.strokes.size === had && [...far.tiles.values()].some((t) => t.v), `издалека: сначала всё, чего ещё нет в плитках (${had}), дальше только плитки`); check(other.strokes.size === 0, 'другому концу стены чужие порции не шлём');
   // Убить на ходу и поднять
   work = Promise.all(crew.map((b) => paint(b, 6))); await wait(1200); console.log('kill -9'); srv.kill('SIGKILL'); await work; await wait(300); await up();
   const back = new Bot(PORT, crew[0].token); await back.ready; check(back.token.equals(crew[0].token) && !back.closed, 'прежний ключ узнан');
   const again = [back, new Bot(PORT), new Bot(PORT)]; await Promise.all(again.map((b) => b.ready)); again.forEach((b) => { b.mayUndo = true; b.view(8000, 300, 9700, 1700, 0); });
   await Promise.all(again.map((b) => paint(b, 6)));
-  await wait(400); console.log('SIGTERM'); const down = new Promise((r) => srv.on('exit', r)); srv.kill('SIGTERM'); await down; await up();
-  const last = new Bot(PORT); await last.ready; await wait(2500);
+  await wait(400); console.log('SIGTERM'); const down = new Promise((r) => srv.on('exit', r)); srv.kill('SIGTERM'); await down;
+  { // пропавший файл плитки сервер обязан собрать заново
+    const db = new Store(dir + '/wall.db', 1), t = db.db.prepare('SELECT * FROM tiles WHERE v > 0 ORDER BY a DESC').all().find((r) => tileXY(r.tile).lod < 3), k = tileXY(t.tile); db.close();
+    fs.rmSync(`${dir}/tiles/1/${k.lod}/${k.x}_${k.y}_${t.v}_c.webp`); console.log('удалён файл плитки ' + k.lod + '/' + k.x + '_' + k.y);
+  }
+  await up();
+  const last = new Bot(PORT); await last.ready;
+  check(await caught(last), 'после запуска всё нарисованное опубликовано');
   for (const b of [...crew, guest, far, other, ...again]) if (b.bad) check(false, b.bad);
   check(crew.every((b) => /^closed$/.test(b.closed)), 'никого не отключили за нарушение: ' + crew.map((b) => b.closed));
   // Чистое проигрывание журнала: с начального рисунка, без снимков
-  const db = new Store(dir + '/wall.db', 1), R = createRenderer(path.join(__dirname, '../client/shared'), path.join(__dirname, '../renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm'));
-  const wall = NX.map((nx, l) => R.newCanvas(0, 0, nx, NY[l]));
-  for (let y = 0; y < NY[0]; y++) for (let x = 0; x < NX[0]; x++) { const f = `${dir}/zero/${x}_${y}.z`; if (fs.existsSync(f)) { const d = zlib.zstdDecompressSync(fs.readFileSync(f)); d.copy(R.mem(wall[0], 0, y * NX[0] + x), 0, 0, T * T * 4); d.copy(R.mem(wall[0], 1, y * NX[0] + x), 0, T * T * 4); } }
-  const keep = db.db.prepare('SELECT * FROM strokes WHERE hidden = 0').all(), ids = new Set(keep.map((s) => s.id)), hidden = db.db.prepare('SELECT count(*) n FROM strokes WHERE hidden > 0').get().n;
-  for (const s of keep) R.begin(wall[0], { tool: s.tool, variant: s.variant, paint: s.paint, rgb: s.rgb, radius: s.radius, seed: s.seed, angle: s.angle, mirror: s.mirror, sten: s.sten ? { id: s.sten, x: s.sx, y: s.sy, angle: s.sangle, size: s.ssize } : null }, s.id);
-  let chunks = 0; for (const c of db.db.prepare('SELECT * FROM chunks ORDER BY seq').all()) { if (!ids.has(c.stroke)) continue; chunks++; if (c.pts) { const b = Buffer.from(c.pts), p = []; for (let i = 0; i < b.length; i += 4) p.push(b.readInt32LE(i)); R.points(wall[0], p, c.stroke); } else R.end(wall[0], c.stroke); }
-  for (let l = 0; l < LODS - 1; l++) for (let y = 0; y < NY[l]; y++) for (let x = 0; x < NX[l]; x++) R.down(wall[l], x, y, wall[l + 1]);
-  const enc = [], names = []; let differ = 0, compared = 0;
-  for (const [k, t] of last.tiles) { if (!t.v) continue; const [l, x, y] = k.split(/[/_]/).map(Number); R.pack(wall[l], x, y); const f = `${dir}/check_${l}_${x}_${y}`, nm = Buffer.from(f), h = Buffer.alloc(4); h.writeUInt32LE(nm.length); enc.push(h, nm, Buffer.from([l < 2 ? 100 : 190]), R.packed()); names.push([f, `${dir}/tiles/1/${l}/${x}_${y}_${t.v}`, k]); }
-  spawnSync(path.join(__dirname, '../encoder/target/release/wall-encoder'), { input: Buffer.concat(enc), maxBuffer: 1e8 });
-  for (const [a, b, k] of names) for (const c of ['_c.webp', '_m.webp']) { compared++; if (!fs.readFileSync(a + c).equals(fs.readFileSync(b + c))) { differ++; console.log('    отличается', k, c); } fs.unlinkSync(a + c); }
-  check(differ === 0 && compared > 50, `стена после сбоя и перезапуска = чистому журналу: порций ${chunks}, отменено мазков ${hidden}, файлов сверено ${compared}, отличий ${differ}`);
-  let forgotten = 0;
-  for (const r of db.db.prepare('SELECT DISTINCT tile FROM tile_chunks').all()) { // задетая плитка без новой версии обязана остаться начальным рисунком
-    const { x, y } = tileXY(r.tile), i = y * NX[0] + x, f = `${dir}/zero/${x}_${y}.z`; if (last.tiles.get(`0/${x}_${y}`).v) continue;
-    const zero = fs.existsSync(f) ? zlib.zstdDecompressSync(fs.readFileSync(f)) : Buffer.alloc(T * T * 8); if (!Buffer.concat([R.raw(wall[0], 0, i), R.raw(wall[0], 1, i)]).equals(zero)) forgotten++;
-  }
-  check(forgotten === 0, 'все изменившиеся плитки опубликованы');
-  db.close(); srv.kill('SIGTERM'); await wait(500); console.log(bad ? 'ИТОГ: ОШИБКИ ' + bad : 'ИТОГ: верно'); process.exit(bad ? 1 : 0);
+  const r = replay(dir, last.tiles);
+  check(r.differ === 0 && r.compared > 50, `стена после сбоя и перезапуска = чистому журналу: порций ${r.chunks}, отменено мазков ${r.hidden}, файлов сверено ${r.compared}, отличий ${r.differ}`);
+  check(r.forgotten === 0, 'все изменившиеся плитки опубликованы');
+  srv.kill('SIGTERM'); await wait(500); console.log(bad ? 'ИТОГ: ОШИБКИ ' + bad : 'ИТОГ: верно'); process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e); srv?.kill('SIGKILL'); process.exit(1); });

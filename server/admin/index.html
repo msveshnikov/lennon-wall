@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#1b1d20">
+<title>Стена: модератор</title>
+<link rel="stylesheet" href="/wall/admin/app.css">
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Стена Леннона</h1>
+  <label for="pw">Пароль модератора</label>
+  <input id="pw" type="password" name="password" autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+  <button class="main">Войти</button>
+  <p id="why" role="alert"></p>
+</form>
+<div id="app" hidden>
+  <section id="stage" aria-label="Стена">
+    <canvas id="gl"></canvas><canvas id="over"></canvas>
+    <p id="tip">Коснись краски, чтобы узнать, чья она</p>
+    <div id="zoom"><button id="in" aria-label="Ближе">+</button><button id="out" aria-label="Дальше">−</button><button id="all" aria-label="Вся стена">⤢</button></div>
+  </section>
+  <aside>
+    <nav id="tabs" role="tablist">
+      <button role="tab" data-t="reports">Жалобы <b id="open"></b></button>
+      <button role="tab" data-t="authors">Авторы</button>
+      <button role="tab" data-t="actions">Журнал</button>
+      <button role="tab" data-t="pick" hidden>Выбор</button>
+    </nav>
+    <div id="panel" tabindex="-1"></div>
+    <footer><span id="people"></span><button id="exit">Выйти</button></footer>
+  </aside>
+</div>
+<div id="toast" role="status" hidden></div>
+<script src="/wall/admin/app.js"></script>
+</body>
+</html>

@@ -5,7 +5,7 @@ const { T, NX, NY } = require('../server/geometry.js');
 
 class Bot {
   constructor(port, token = Buffer.alloc(16)) {
-    this.token = token; this.tiles = new Map(); this.strokes = new Map(); this.acks = 0; this.sent = 0; this.ids = new Map(); this.seq = 0; this.local = 0; this.closed = ''; this.undone = []; this.kept = []; this.around = 0; this.lag = [];
+    this.token = token; this.tiles = new Map(); this.strokes = new Map(); this.acks = 0; this.sent = 0; this.ids = new Map(); this.seq = 0; this.local = 0; this.closed = ''; this.undone = []; this.kept = []; this.around = 0; this.lag = []; this.flags = []; this.mute = 0;
     this.ws = new WebSocket(`ws://127.0.0.1:${port}/wall/ws`);
     this.ready = new Promise((ok) => { this.ok = ok; });
     this.ws.on('open', () => this.ws.send(Buffer.concat([Buffer.from([1, 2]), this.token])));
@@ -35,6 +35,9 @@ class Bot {
       case 109: this.undone.push(b.readUInt32LE(1)); return;
       case 110: this.around = b[1]; return;
       case 111: this.kept.push(b.readUInt32LE(1)); return;
+      case 112: this.flags.push(b[1]); return;
+      case 113: this.mute = b[1]; return;
+      case 114: this.placed = true; return;
       default: this.bad = 'неизвестное сообщение ' + b[0];
     }
   }
@@ -52,6 +55,7 @@ class Bot {
     this.sent++; this.ws.send(b);
   }
   end(l, n) { const b = Buffer.alloc(5); b[0] = 4; b.writeUInt16LE(l, 1); b.writeUInt16LE(n, 3); this.sent++; this.ws.send(b); }
+  flag(reason, x, y) { const b = Buffer.alloc(10); b[0] = 8; b[1] = reason; b.writeInt32LE(x, 2); b.writeInt32LE(y, 6); this.ws.send(b); }
   undo(ids) { const b = Buffer.alloc(2 + ids.length * 4); b[0] = 7; b[1] = ids.length; ids.forEach((v, i) => b.writeUInt32LE(v, 2 + i * 4)); this.ws.send(b); }
 }
 module.exports = { Bot };
