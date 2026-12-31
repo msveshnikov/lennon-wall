@@ -12,6 +12,8 @@ const [url, out] = process.argv.slice(2), V = { width: 860, height: 600 };
     const c = await b.newContext({ viewport: V, deviceScaleFactor: 1, locale: 'ru-RU' }), p = await c.newPage(); p.name_ = name;
     p.on('console', (m) => { if (/ERROR|отказала/.test(m.text())) { console.log(name, m.text().slice(0, 300)); if (/ERROR/.test(m.text()) && !p.quiet) bad++; } }); p.on('pageerror', (e) => { bad++; console.log(name, String(e)); });
     await p.goto(url + (url.includes('?') ? '&' : '?') + 'state&noscale'); await p.waitForFunction((b) => window.wallState && window.wallState.online && (b || window.wallState.same), busy, { timeout: 300000 });
+    const f = await p.evaluate(() => window.wallState.frames), t0 = Date.now(); await p.waitForSelector('#curtain', { state: 'detached', timeout: 90000 });
+    if (busy) { const n = await p.evaluate(() => window.wallState.frames) - f; check(n < 50, `занавес открылся при непрерывном рисовании, кадров ${n} (без видеокарты ${(Date.now() - t0) / 1000} с)`); }
     await p.mouse.move(430, 250); for (let i = 0; i < 7; i++) { await p.mouse.wheel(0, -120); await wait(150); }
     await wait(500); return p;
   };

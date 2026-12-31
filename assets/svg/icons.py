@@ -29,6 +29,7 @@ J={ # кнопки, белые линии 48x48
 'pipette':'<path d="M28,8c4,-5 13,3 8,8l-5,5l2,2l-3,3l-12,-12l3,-3l2,2z" fill="#fff6e6"/><path d="M26,21L12,35l-2,5l5,-2l14,-14" fill="none" stroke="#fff6e6" stroke-width="3.400" stroke-linejoin="round"/>',
 'undo':'<path d="M17,9L7,19l10,10" fill="none" stroke="#fff6e6" stroke-width="4.500" stroke-linecap="round" stroke-linejoin="round"/><path d="M9,19h18a10,10 0 0 1 0,20h-9" fill="none" stroke="#fff6e6" stroke-width="4.500" stroke-linecap="round"/>',
 'eye':'<path d="M4,24q20,-26 40,0q-20,26 -40,0z" fill="none" stroke="#fff6e6" stroke-width="4" stroke-linejoin="round"/><circle cx="24" cy="24" r="6.500" fill="#fff6e6"/>',
+'flag':'<path d="M12,6v37" stroke="#fff6e6" stroke-width="4.500" stroke-linecap="round"/><path d="M14,8q8,-4 14,0t12,1l-5,9l5,9q-6,3 -12,-1t-14,1z" fill="#ff6b5e"/>',
 'mix':'<path d="M24,5a19,19 0 1 0 0,38c5,0 3,-5 2,-7c-1,-4 3,-5 6,-5c8,0 11,-4 11,-9c0,-10 -9,-17 -19,-17z" fill="#f1dcc0"/><circle cx="14" cy="21" r="3.600" fill="#d8232f"/><circle cx="21" cy="12.500" r="3.600" fill="#f2c51d"/><circle cx="31" cy="13" r="3.600" fill="#2fae4a"/><circle cx="37" cy="21" r="3.600" fill="#1b4fae"/>',
 'pin':'<path d="M10,25l9,9L39,13" fill="none" stroke="#fff6e6" stroke-width="5.500" stroke-linecap="round" stroke-linejoin="round"/>',
 'cross':'<path d="M13,13l22,22M35,13L13,35" stroke="#fff6e6" stroke-width="5.500" stroke-linecap="round"/>',

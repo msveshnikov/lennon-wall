@@ -33,6 +33,7 @@ class Tile:
 	var lazy := false            # всё новое в ней мы уже видели и нарисовали сами
 	var req_v := 0               # что качаем
 	var req_a := 0
+	var soft := 0                # с какого уровня растянута основа, пока своей нет
 	var surf: TileSurface
 	var pieces: Array[PaintStroke.Piece] = []
 	var unsure := 0              # сколько кусков ещё без номера
@@ -51,7 +52,7 @@ var root_url := ""
 var version := 1
 var known := false               # версии плиток получены от сервера
 var target_lod := 0              # уровень, который сейчас на экране
-var max_cached := 160
+var max_cached := 210
 var tiles := {}
 var actions: Array = []          # [номер, [мазки], время]
 var blank: ImageTexture
@@ -73,8 +74,14 @@ var _action := 0
 var _open := 0                   # сколько своих мазков идёт
 var _far := {}                   # чужие начатые мазки: номер -> мазок
 var _drawn := {}                 # номера порций, которые нарисованы здесь
+var decode_ms := 0.0             # для проверок: сколько всего ушло на приём картинок
+var _last_us := 0
+var _frame_us := 0               # сколько длился прошлый кадр
 var _retry_at := {}
-var _start_ms := 0
+var _js                          # загрузчик страницы: качает и распаковывает вне нашего потока
+var _js_cb
+var _asked := 0                  # сколько плиток у него в работе
+var _ahead: Array[Tile] = []     # понадобятся, если приблизить или отдалить
 
 func _ready() -> void:
 	var im := Image.create_empty(TileSurface.SIZE, TileSurface.SIZE, false, Image.FORMAT_RGBA8)
@@ -93,7 +100,6 @@ static func key(lod: int, x: int, y: int) -> int:
 
 func start(url: String) -> void:
 	root_url = url
-	_start_ms = Time.get_ticks_msec()
 	var h := HTTPRequest.new()
 	h.accept_gzip = false   # в вебе распаковывает сам браузер, вторая распаковка ломает ответ
 	add_child(h)
@@ -179,6 +185,22 @@ func set_view(rect: Rect2, lod: int) -> void:
 	near.sort_custom(func(p, q): return p[0] < q[0])
 	for n in near:
 		_near.append(n[1])
+	# Наперёд: на уровень ближе то, что в середине экрана, и на уровень дальше вокруг него
+	_ahead.clear()
+	for l in [lod - 1, lod + 1]:
+		if l < 0 or l >= COARSE:
+			continue
+		var side := float(T << l)
+		var half := rect.size * (0.27 if l < lod else 0.75)
+		var mid := rect.get_center()
+		var p := ((mid - half) / side).floor().max(Vector2.ZERO)
+		var q := ((mid + half) / side).floor().min(Vector2(NX[l] - 1, NY[l] - 1))
+		var some: Array[Tile] = []
+		for y in range(int(p.y), int(q.y) + 1):
+			for x in range(int(p.x), int(q.x) + 1):
+				some.append(tile(l, x, y))
+		some.sort_custom(func(m, n): return Vector2(m.x + 0.5, m.y + 0.5).distance_squared_to(mid / side) < Vector2(n.x + 0.5, n.y + 0.5).distance_squared_to(mid / side))
+		_ahead.append_array(some.slice(0, maxi(max_cached - _near.size(), 20) / 2))
 	_line_up()
 
 func _shown(t: Tile) -> bool:
@@ -213,9 +235,14 @@ func _line_up() -> void:
 	for t in _near:
 		if t.lod < COARSE and _needs(t):
 			_queue.append(t)
+	if _open <= 0:
+		for t in _ahead:
+			t.used = frame
+			if _needs(t):
+				_queue.append(t)
 
 func _pump() -> void:
-	if not started() or not (known or Time.get_ticks_msec() - _start_ms > 5000):
+	if not started() or not known:   # без номеров с сервера показали бы стену, какой она была до людей
 		return
 	if frame % 8 == 0:
 		_line_up()
@@ -223,6 +250,20 @@ func _pump() -> void:
 		var t: Tile = _queue[0]
 		if not _needs(t) or _retry_at.get(t.k, 0) > Time.get_ticks_msec():
 			_queue.pop_front()
+			continue
+		if _js:
+			# Загрузка наперёд не должна стоять на пути у того, что нужно сейчас
+			if _asked >= (12 if not hurry and t.lod < COARSE and not visible_keys.has(t.k) else 48):
+				return
+			_queue.pop_front()
+			t.busy = true
+			t.req_v = t.want_v
+			t.req_a = t.want_a
+			if t.req_v == 0 and not _have[t.lod].has(Vector2i(t.x, t.y)):
+				_arrive(t, blank, blank)
+			else:
+				_asked += 1
+				_js.want(t.lod, t.x, t.y, t.req_v)
 			continue
 		var free: Array[int] = []
 		for i in _http.size():
@@ -244,6 +285,25 @@ func _pump() -> void:
 				else "%s/tiles/1/%d/%d_%d_%d_%s.webp" % [root_url, t.lod, t.x, t.y, t.req_v, "cm"[i]]
 			if _http[free[i]].request(url) != OK:
 				_on_http(HTTPRequest.RESULT_CANT_CONNECT, 0, PackedStringArray(), PackedByteArray(), free[i])
+
+## Плитки берёт загрузчик страницы, если он есть
+func use_loader(js) -> void:
+	_js = js
+	if _js:
+		_js_cb = JavaScriptBridge.create_callback(_on_js)
+		_js.onTile = _js_cb
+
+func _on_js(a: Array) -> void:
+	_asked -= 1
+	var t: Tile = tiles.get(key(int(a[0]), int(a[1]), int(a[2])))
+	if t == null or not t.busy or t.req_v != int(a[3]):
+		return
+	if a[4] == null:
+		_fail(t)
+		return
+	var b := JavaScriptBridge.js_buffer_to_packed_byte_array(a[4])
+	bytes += b.size()
+	_arrived.append([t, 2, b])
 
 func _on_http(result: int, code: int, _h: PackedStringArray, body: PackedByteArray, slot: int) -> void:
 	var job = _busy[slot]
@@ -269,11 +329,19 @@ func _fail(t: Tile) -> void:
 
 func _decode() -> void:
 	var t0 := Time.get_ticks_usec()
-	var limit := 5000 if _open <= 0 else 1000   # под пальцем плавность важнее свежих картинок
+	_frame_us = mini(t0 - _last_us, 200000)
+	_last_us = t0
+	var limit := (maxi(8000, _frame_us / 4) if blurred() else 5000) if _open <= 0 else 1000   # под пальцем плавность важнее свежих картинок
+	if hurry:
+		limit = 100000
 	while not _arrived.is_empty() and Time.get_ticks_usec() - t0 < limit:
 		var a: Array = _arrived.pop_front()
 		var t: Tile = a[0]
 		if not t.busy:
+			continue
+		if a[1] == 2:
+			var half: int = a[2].size() / 2
+			_arrive(t, _texture(a[2].slice(0, half)), _texture(a[2].slice(half)))
 			continue
 		var im := Image.new()
 		if im.load_webp_from_buffer(a[2]) != OK:
@@ -284,9 +352,13 @@ func _decode() -> void:
 		if t.parts[0] and t.parts[1]:
 			_arrive(t, t.parts[0], t.parts[1])
 			t.parts = [null, null]
+	decode_ms += (Time.get_ticks_usec() - t0) / 1000.0
+
+static func _texture(rgba: PackedByteArray) -> Texture2D:
+	return ImageTexture.create_from_image(Image.create_from_data(TileSurface.SIZE, TileSurface.SIZE, false, Image.FORMAT_RGBA8, rgba))
 
 func _arrive(t: Tile, c: Texture2D, m: Texture2D) -> void:
-	var first := not t.ready
+	var first := not t.ready and t.surf   # мазки уже легли на пустую или размытую основу
 	t.busy = false
 	t.ready = true
 	t.c = c
@@ -296,8 +368,11 @@ func _arrive(t: Tile, c: Texture2D, m: Texture2D) -> void:
 	t.used = frame
 	loaded += 1
 	_settle(t, true)
-	if first and t.surf:
+	if first:
 		t.chg = Rect2i(t.origin(), Vector2i(T, T))
+		if t.surf == null:                # уже уснула, но мелкие уровни взяли с неё пустоту
+			_mark_parents(t, true)
+			t.chg = Rect2i()
 
 # ---------- живые плитки ----------
 
@@ -352,8 +427,10 @@ func _put_base(t: Tile) -> void:
 		var q := _look(p) if p else []
 		if not q.is_empty():
 			t.surf.reset(q[0], q[1], k, p.origin())
+			t.soft = l
 			return
 	t.surf.reset(blank, blank)
+	t.soft = LODS
 
 func _rebuild(t: Tile) -> void:
 	_put_base(t)
@@ -674,13 +751,15 @@ func update() -> void:
 	if frame % 10 == 0:
 		_keep_house()
 
-func _mark_parents(t: Tile) -> void:
+func _mark_parents(t: Tile, only_live := false) -> void:
 	var l := t.lod + 1
 	var a := t.chg.position / 2 - Vector2i.ONE * (G + 1)
 	var b := t.chg.end / 2 + Vector2i.ONE * (G + 1)
 	for y in range(maxi(floori(float(a.y) / T), 0), mini(floori(float(b.y) / T), NY[l] - 1) + 1):
 		for x in range(maxi(floori(float(a.x) / T), 0), mini(floori(float(b.x) / T), NX[l] - 1) + 1):
 			var p := tile(l, x, y)
+			if only_live and p.surf == null:
+				continue
 			_make_live(p)
 			p.dirty[t.k] = true
 
@@ -757,6 +836,41 @@ func settled() -> bool:
 		if not t.ready or not t.dirty.is_empty():
 			return false
 	return true
+
+## То же, но только про нарисованное к первому вызову: кто рисует прямо сейчас, тот ждать не заставляет
+var hurry := false                # занавес закрыт: плавность не важна
+var _first = null                 # {ключ: версия на экране}
+func first_settled() -> bool:
+	if not started() or not known:
+		return false
+	if _first == null:
+		_first = {}
+		for k in visible_keys:
+			_first[k] = tiles[k].want_v
+	# Мазок лёг на плитку, которой ещё нет: на экран с неё поднимутся дыра или размытое пятно
+	for t in _live:
+		var up := target_lod - t.lod
+		if not t.ready and t.soft > target_lod and up >= 0 and visible_keys.has(key(target_lod, t.x >> up, t.y >> up)):
+			return false
+	for k in visible_keys:
+		var t: Tile = tiles[k]
+		if not t.ready or (t.surf == null and t.v < _first.get(k, 0)):
+			return false
+	return not visible_keys.is_empty()
+
+## Всё, что на экране, самой свежей версии
+func up_to_date() -> bool:
+	for k in visible_keys:
+		if tiles[k].v != tiles[k].want_v and not tiles[k].surf:
+			return false
+	return not visible_keys.is_empty()
+
+## На экране есть место, где вместо нужного уровня растянут мелкий
+func blurred() -> bool:
+	for k in visible_keys:
+		if _look(tiles[k]).is_empty():
+			return true
+	return false
 
 ## На экране ровно то, что нарисовал сервер
 func same_as_server() -> bool:

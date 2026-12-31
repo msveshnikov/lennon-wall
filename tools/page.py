@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Шапка страницы для поисковиков и соцсетей: tools/page.py <index.html>. Запускается из build_web.sh после экспорта Godot."""
-import json, re, sys
+import hashlib, json, os, re, sys
 URL = "https://maxims.top/wall/"
 TITLE = "Стена Леннона: рисуй граффити онлайн | Lennon Wall"
 NAME = "Стена Леннона"
@@ -40,5 +40,20 @@ s, n = re.subn(r"<title>.*?</title>", f"<title>{TITLE}</title>\n{HEAD}", s, coun
 # Логотип Godot из заставки: соцсети брали его как картинку страницы
 s = re.sub(r'(<img id="status-splash"[^>]*?) src="[^"]*"', r'\1 src="data:,"', s)
 s, k = re.subn(r"(<canvas id=\"canvas\"[^>]*>).*?(</canvas>)", lambda m: f"{m[1]}<h1>{NAME}</h1><p>{DESC}</p><p lang=\"en\">{EN}</p>{m[2]}", s, count=1, flags=re.S)
+# Занавес и загрузчик стены: client/web/load.js
+BASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build/base/")
+tag = " ".join(f'data-{q}="{hashlib.sha256(open(f"{BASE}pack_{q}.bin", "rb").read()).hexdigest()[:12]}"' for q in ("far", "1", "0"))
+CURTAIN = f'''<!-- curtain --><style>
+#curtain {{ position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; background: #9c9994; color: #1f1a16; font: 17px/1.4 system-ui, sans-serif; text-align: center; transition: opacity .35s; }}
+#curtain b {{ font-size: clamp(28px, 7vw, 44px); line-height: 1.1; }}
+#curtain-line {{ width: min(300px, 70vw); height: 6px; border-radius: 3px; background: #0003; overflow: hidden; }}
+#curtain-bar {{ width: 100%; height: 100%; background: #b3202a; transform: scaleX(0); transform-origin: left; }}
+#status-progress {{ opacity: 0; }}
+</style><div id="curtain" role="status"><b>{NAME}</b><div id="curtain-line"><div id="curtain-bar"></div></div><span id="curtain-text"></span></div>
+<!-- /curtain -->'''
+s = re.sub(r"<!-- curtain -->.*?<!-- /curtain -->\n?|<script src=\"load.js\"[^>]*></script>\n?", "", s, flags=re.S)
+s, c1 = re.subn(r'(?=<div id="status">)', lambda m: CURTAIN + "\n", s, count=1)
+s, c2 = re.subn(r'(?=<script src="index.js">)', lambda m: f'<script src="load.js" {tag}></script>\n', s, count=1)
+k = k and c1 and c2
 assert n == 1 and k == 1, "index.html изменился, проверьте tools/page.py"
 open(p, "w", encoding="utf-8").write(s)

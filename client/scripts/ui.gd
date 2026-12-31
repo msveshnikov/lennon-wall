@@ -9,6 +9,7 @@ signal size_changed(v: float)
 signal option_picked(name: String, value: int)
 signal stencil_picked(id: int)
 signal action(name: String)
+signal flag_picked(reason: int)
 signal go_to(u: Vector2)      # место на мини-карте, 0..1
 
 const TOOLS := ["spray", "marker", "chalk", "brush", "roller", "pole", "bucket", "palm"]
@@ -22,7 +23,11 @@ const TXT := {
 		"sten1": "Двигай трафарет одним пальцем, двумя поворачивай и меняй размер", "sten2": "Мышь двигает, колесо меняет размер, Shift + колесо поворачивает",
 		"sten3": "Крась поверх картона", "hand": "Рука: один палец двигает стену", "pip": "Коснись цвета на стене", "undo0": "Отменять нечего",
 		"net": "Нет связи, пробую ещё раз", "offline": "Нет связи со стеной, подключаюсь", "lost": "Связь прервалась, последний мазок не сохранился",
-		"undo1": "Отменить можно только в течение минуты", "reload": "Стена обновилась, перезагрузи страницу", "nopalm": "Ладонь ставят без трафарета"},
+		"undo1": "Отменить можно только в течение минуты", "reload": "Стена обновилась, перезагрузи страницу", "nopalm": "Ладонь ставят без трафарета",
+		"flag": "Коснись рисунка, на который жалуешься", "why": "Что не так с этим рисунком?", "why0": "Оскорбление или ненависть", "why1": "Непристойность",
+		"why2": "Реклама или спам", "why3": "Испортили чужую работу", "why4": "Другое", "back": "Передумал",
+		"flag0": "Жалоба отправлена, модератор посмотрит", "flag1": "Это начальный рисунок стены. Его можно закрасить", "flag2": "Жалоб уже достаточно, спасибо",
+		"mute1": "Рисовать на стене тебе больше нельзя, смотреть можно", "mute2": "С этого адреса рисовать пока нельзя, попробуй через час"},
 	"en": {"spray": "Spray can", "marker": "Marker", "chalk": "Chalk", "brush": "Brush", "roller": "Roller", "pole": "Pole roller",
 		"bucket": "Bucket", "palm": "Handprint", "wide": "Wide", "thin": "Thin", "acryl": "Acrylic", "oil": "Oil", "left": "Left",
 		"right": "Right", "adult": "Adult", "child": "Child", "pin": "Fix in place", "move": "Move", "off": "Remove",
@@ -30,7 +35,11 @@ const TXT := {
 		"sten1": "Drag the stencil with one finger, turn and resize with two", "sten2": "Drag to move, wheel to resize, Shift + wheel to turn",
 		"sten3": "Paint over the cardboard", "hand": "Hand: one finger moves the wall", "pip": "Touch a colour on the wall", "undo0": "Nothing to undo",
 		"net": "No connection, trying again", "offline": "No connection to the wall, reconnecting", "lost": "Connection lost, your last stroke was not saved",
-		"undo1": "You can undo only within a minute", "reload": "The wall was updated, reload the page", "nopalm": "Handprints go without a stencil"},
+		"undo1": "You can undo only within a minute", "reload": "The wall was updated, reload the page", "nopalm": "Handprints go without a stencil",
+		"flag": "Touch the painting you want to report", "why": "What is wrong with this painting?", "why0": "Insult or hate", "why1": "Obscene",
+		"why2": "Ads or spam", "why3": "Ruined someone's work", "why4": "Something else", "back": "Never mind",
+		"flag0": "Report sent, a moderator will look at it", "flag1": "This is the wall's original artwork. You can paint over it", "flag2": "That is enough reports for now, thank you",
+		"mute1": "You can no longer paint on this wall, but you can look", "mute2": "Painting from this address is paused, try again in an hour"},
 }
 
 var t: Dictionary
@@ -56,6 +65,8 @@ var _dots := Control.new()
 var _others := PackedVector2Array()   # где рисуют другие, доли стены
 var _picker: PanelContainer
 var _sten_row: PanelContainer
+var _why: PanelContainer
+var _flag: Button
 var _ring := Control.new()
 var _hue := 0.0
 var _sat := 0.8
@@ -185,6 +196,10 @@ func _ready() -> void:
 		var b := _icon_button(a, func(): action.emit(a))
 		_side.add_child(b)
 		_side_btn[a] = b
+	_flag = _icon_button("flag", func(): action.emit("flag"))   # отдельно от рисования, в углу
+	_side_btn.flag = _flag
+	_flag.tooltip_text = t.flag
+	add_child(_flag)
 	# Размер
 	_slider.focus_mode = Control.FOCUS_NONE
 	_slider.step = 0.005
@@ -246,6 +261,7 @@ func _ready() -> void:
 	add_child(_hint)
 	_build_stencils()
 	_build_picker()
+	_build_why()
 
 func _knob() -> Texture2D:
 	var im := Image.create_empty(40, 40, false, Image.FORMAT_RGBA8)
@@ -284,6 +300,37 @@ func _build_stencils() -> void:
 		r.mouse_filter = Control.MOUSE_FILTER_IGNORE
 		b.add_child(r)
 		g.add_child(b)
+
+## Причины жалобы
+func _build_why() -> void:
+	_why = _popup()
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 6)
+	_why.add_child(v)
+	var q := Label.new()
+	q.text = t.why
+	q.add_theme_font_size_override("font_size", 17)
+	v.add_child(q)
+	var g := GridContainer.new()
+	g.name = "G"
+	g.add_theme_constant_override("h_separation", 6)
+	g.add_theme_constant_override("v_separation", 6)
+	v.add_child(g)
+	for i in 6:
+		var b := _button(func():
+			_why.visible = false
+			flag_picked.emit(i if i < 5 else -1), Vector2(236, 46))
+		b.text = t["why%d" % i] if i < 5 else t.back
+		b.add_theme_font_size_override("font_size", 16)
+		_paint_button(b, false)
+		b.add_theme_stylebox_override("normal", _style(Color("5a4029"), 10))
+		g.add_child(b)
+
+func ask_why() -> void:
+	_hint_t = 0.01
+	close_popups()
+	_why.visible = true
+	layout(size)
 
 func _build_picker() -> void:
 	_picker = _popup()
@@ -351,7 +398,10 @@ func _color_changed_quiet() -> void:
 
 ## Закрыть всплывающее; true, если было что закрывать
 func close_popups() -> bool:
-	var was := _picker.visible or _sten_row.visible
+	var was := _picker.visible or _sten_row.visible or _why.visible
+	if _why.visible:
+		_why.visible = false
+		flag_picked.emit(-1)
 	_picker.visible = false
 	_sten_row.visible = false
 	return was
@@ -492,11 +542,12 @@ func layout(s: Vector2) -> void:
 	var bottom := s.y - h - 10.0
 	_side.position = Vector2(8, top if low else maxf(top, bottom - 5 * 54 - 60.0))
 	_side.add_theme_constant_override("separation", 2 if low else 6)
-	var sh := minf(bottom - top, 340.0)
+	_flag.position = Vector2(s.x - 56, 8.0 if low or wide else top)
+	var sh := minf(bottom - maxf(top, _flag.position.y + 58.0), 340.0)
 	_slider.size = Vector2(44, sh)
 	if not low and not wide:
 		bottom -= 58.0   # на узком экране под ползунком переключатели
-		sh = minf(sh, bottom - top)
+		sh = minf(sh, bottom - top - 58.0)
 		_slider.size.y = sh
 	_slider.position = Vector2(s.x - 52, bottom - sh)
 	if not low and not wide:
@@ -504,6 +555,9 @@ func layout(s: Vector2) -> void:
 	_opts.reset_size()
 	var ow := _opts.get_combined_minimum_size()
 	_opts.position = Vector2((s.x - ow.x) * 0.5, bottom - ow.y - (0.0 if low else 4.0))
+	_why.get_child(0).get_node("G").columns = 2 if s.x > 560.0 else 1
+	_why.reset_size()
+	_why.position = ((free.size - _why.size) * 0.5).max(Vector2(4, 4))
 	_sten_row.get_node("G").columns = 7 if s.x > 560.0 else 4
 	for p in [_sten_row, _picker]:
 		p.reset_size()

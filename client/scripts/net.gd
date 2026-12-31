@@ -13,6 +13,9 @@ signal far_points(id: int, seq: int, pts: PackedInt32Array)
 signal far_ended(id: int, seq: int)
 signal undone(id: int)
 signal undo_refused()
+signal flagged(code: int)                         # 0 принята, 1 здесь только начальный рисунок, 2 хватит на сегодня
+signal muted(state: int)                          # 0 рисовать можно, 1 бан, 2 с этого адреса новым людям пока нельзя
+signal placed()                                  # сервер прислал всё, что уже нарисовано там, куда мы смотрим
 signal others(points: PackedVector2Array)         # где рисуют другие, пиксели стены
 
 const PROTO := 2
@@ -100,7 +103,7 @@ func _read(b: PackedByteArray) -> void:
 			tiles_came.emit(list)
 		104:
 			var why := b.slice(1).get_string_from_utf8()
-			stopped = why == "reload" or why == "ban"
+			stopped = why == "reload"   # с баном смотреть можно: войдём заново, сервер пришлёт muted
 			_pause = 10.0
 			push_warning("стена отказала: " + why)
 			rejected.emit(why)
@@ -132,6 +135,12 @@ func _read(b: PackedByteArray) -> void:
 			others.emit(p)
 		111:
 			undo_refused.emit()
+		112:
+			flagged.emit(b[1])
+		113:
+			muted.emit(b[1])
+		114:
+			placed.emit()
 
 static func _path(b: PackedByteArray, o: int) -> StrokePath:
 	var q := StrokePath.new()
@@ -204,6 +213,16 @@ func undo(ids: Array[int]) -> void:
 	b[1] = ids.size()
 	for i in ids.size():
 		b.encode_u32(2 + i * 4, ids[i])
+	_ws.send(b)
+
+## Пожаловаться на краску в точке стены
+func flag(reason: int, p: Vector2) -> void:
+	var b := PackedByteArray()
+	b.resize(10)
+	b[0] = 8
+	b[1] = reason
+	b.encode_s32(2, int(p.x * 8.0))
+	b.encode_s32(6, int(p.y * 8.0))
 	_ws.send(b)
 
 func look(r: Rect2, lod: int) -> void:

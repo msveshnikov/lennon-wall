@@ -29,7 +29,9 @@ var oil := 0
 var hand_right := 1
 var hand_child := 0
 var hand_angle := 0.0
-var mode := ""                 # "", hand, pipette
+var mode := ""                 # "", hand, pipette, flag
+var mute := 0                  # 1 бан, 2 с этого адреса новым людям пока нельзя
+var flag_at := Vector2(-1, -1) # место жалобы, пиксели стены
 var last_tool_mode := ""
 
 # рисование
@@ -74,6 +76,14 @@ var map_t := 0.0
 var autotest: Node
 var look_t := 0.0
 var looked := []               # что сервер знает о нашем экране
+var js_tiles                    # загрузчик страницы, client/web/load.js; занавес тоже его
+var placed := false
+var curtain_t := 0.0
+var curtain_n := 0
+var curtain_f := 0
+var curtain_ft := 0.0
+var blur_n := 0                 # и сколько кадров
+var blur_ms := 0.0              # сколько всего на экране было что-то размытое, для проверок
 var tell_state := false        # ?state: состояние для проверок в window.wallState
 var no_scale := false          # ?noscale: для снимков на сервере без видеокарты
 
@@ -85,7 +95,7 @@ func _ready() -> void:
 		sizes[k] = TOOLS[k][4]
 	var phone := OS.has_feature("web_android") or OS.has_feature("web_ios")
 	if phone:
-		canvas.max_cached = 110
+		canvas.max_cached = 120
 	add_child(net)
 	add_child(canvas)
 	outbox.net = net
@@ -101,7 +111,14 @@ func _ready() -> void:
 	net.far_ended.connect(canvas.far_end)
 	net.undone.connect(canvas.undone)
 	net.undo_refused.connect(canvas.refetch)
+	net.flagged.connect(func(c): ui.hint(ui.t["flag%d" % c], 4.0))
+	net.muted.connect(_on_mute)
 	net.others.connect(func(p): ui.show_others(p, WallView.WALL * WallView.PXM))
+	net.placed.connect(func(): placed = true)
+	if OS.has_feature("web"):
+		js_tiles = JavaScriptBridge.get_interface("wallTiles")
+		canvas.use_loader(js_tiles)
+		canvas.hurry = js_tiles != null
 	view.canvas = canvas
 	add_child(view)
 	add_child(card)
@@ -124,6 +141,7 @@ func _ready() -> void:
 	ui.option_picked.connect(_on_option)
 	ui.stencil_picked.connect(_on_stencil)
 	ui.action.connect(_on_action)
+	ui.flag_picked.connect(_on_flag)
 	ui.go_to.connect(func(u): view.look_at_x(Vector2(u.x * WallView.WALL.x, (1.0 - u.y) * WallView.WALL.y)))
 	canvas.start(net.base)
 	get_viewport().size_changed.connect(_layout)
@@ -228,16 +246,18 @@ func _set_mode(m: String) -> void:
 	mode = m
 	ui.mark("hand", m == "hand")
 	ui.mark("pipette", m == "pipette")
+	ui.mark("flag", m == "flag")
 
 func _on_action(a: String) -> void:
 	match a:
 		"stencil":
 			ui.toggle_stencils()
-		"hand", "pipette":
+		"hand", "pipette", "flag":
 			_end()
+			ui.close_popups()
 			_set_mode("" if mode == a else a)
 			if mode != "":
-				ui.hint(ui.t.hand if a == "hand" else ui.t.pip)
+				ui.hint({"hand": ui.t.hand, "pipette": ui.t.pip, "flag": ui.t.flag}[a], 4.0)
 		"undo":
 			undo()
 		"eye":
@@ -262,6 +282,32 @@ func undo() -> void:
 	drips = drips.filter(func(d): return not list.has(d.s))
 	outbox.undo(list)
 
+# ---------- жалоба и бан ----------
+
+## Коснулись места: спросить причину. Палец, который ведёт, просто двигает стену
+func _flag_place(p: Vector2) -> void:
+	var w := view.to_wall(p)
+	if not Rect2(Vector2.ZERO, WallView.WALL * WallView.PXM).has_point(w):
+		return
+	flag_at = w
+	ui.ask_why()
+
+func _on_flag(reason: int) -> void:
+	_set_mode("")
+	if reason < 0:
+		return
+	if net.online:
+		net.flag(reason, flag_at)
+	else:
+		ui.hint(ui.t.offline)
+
+func _on_mute(state: int) -> void:
+	mute = state
+	if mute:
+		_end()
+		drips.clear()
+		ui.hint(ui.t["mute%d" % mute], 6.0)
+
 # ---------- связь ----------
 
 func _on_welcome(table: PackedByteArray) -> void:
@@ -276,7 +322,9 @@ func _on_lost() -> void:
 	fresh = PackedFloat32Array()
 	drips.clear()
 	ui.show_others(PackedVector2Array(), Vector2.ONE)
-	ui.hint(ui.t.lost if outbox.reset() else ui.t.offline, 4.0)
+	var had := outbox.reset()
+	if js_tiles == null:       # под занавесом об этом скажет он сам
+		ui.hint(ui.t.lost if had else ui.t.offline, 4.0)
 
 func _tell_view(dt: float) -> void:
 	look_t += dt
@@ -483,13 +531,16 @@ func _key(e: InputEventKey) -> void:
 func _press(p: Vector2) -> void:
 	pointer = p
 	down_at = p
-	if mode == "hand" or (card.id and not card.fixed):
+	if mode == "hand" or mode == "flag" or (card.id and not card.fixed):
 		return
 	if mode == "pipette":
 		_pick(p)
 		return
 	if not net.online:
 		ui.hint(ui.t.reload if net.stopped else ui.t.offline)
+		return
+	if mute:
+		ui.hint(ui.t["mute%d" % mute], 4.0)
 		return
 	var k: String = WallUI.TOOLS[tool_i]
 	if k != "pole" and k != "palm" and radius() * 2.0 / WallView.PXM * view.ppm < MIN_LINE:
@@ -509,7 +560,7 @@ func _press(p: Vector2) -> void:
 
 func _drag(p: Vector2, old: Vector2) -> void:
 	pointer = p
-	if mode == "hand":
+	if mode == "hand" or (mode == "flag" and down_at.distance_to(p) > 10.0):
 		view.pan(p - old)
 	elif mode == "pipette":
 		_pick(p)
@@ -526,6 +577,10 @@ func _release(p: Vector2) -> void:
 	if mode == "pipette":
 		_pick(p)
 		_set_mode("")
+		return
+	if mode == "flag":
+		if down_at.distance_to(p) <= 10.0:
+			_flag_place(p)
 		return
 	if not drawing:
 		return
@@ -726,8 +781,12 @@ func _process(dt: float) -> void:
 	canvas.update()
 	view.update(dt)
 	_tell_view(dt)
+	_run_curtain(minf(dt, 0.25))
 	_show_pointer()
 	map_t += dt
+	if tell_state and js_tiles == null and canvas.blurred():
+		blur_ms += dt * 1000.0
+		blur_n += 1
 	var r := view.visible_px()
 	var w := WallView.WALL * WallView.PXM
 	var mr := Rect2(r.position / w, r.size / w)
@@ -737,11 +796,30 @@ func _process(dt: float) -> void:
 		map_t = 0.0
 		ui.refresh_map_paint()
 		if tell_state:
-			JavaScriptBridge.eval("window.wallState={same:%s,online:%s,live:%d,failed:%d,lod:%d,kb:%d}" % [canvas.same_as_server(), net.online, canvas.live_count(), canvas.failed, view.lod, canvas.bytes / 1000])
+			JavaScriptBridge.eval("window.wallState={blur:%d,blurN:%d,frames:%d,decode:%.2f,same:%s,online:%s,live:%d,failed:%d,lod:%d,kb:%d}" % [blur_ms, blur_n, canvas.frame, canvas.decode_ms / maxf(canvas.loaded, 1.0), canvas.same_as_server(), net.online, canvas.live_count(), canvas.failed, view.lod, canvas.bytes / 1000])
 		if canvas.failed > 0 and not canvas.started():
 			ui.hint(ui.t.net)
 	_watch_speed(dt)
 	cpu_ms = (Time.get_ticks_usec() - t0) / 1000.0
+
+## Занавес: стену открываем, когда на экране всё до последнего мазка и в полной чёткости
+func _run_curtain(dt: float) -> void:
+	if js_tiles == null:
+		return
+	curtain_t += dt
+	var all := placed and net.online and canvas.settled() and canvas.up_to_date()
+	curtain_n = curtain_n + 1 if all else 0
+	# Кто-то рисует не отрываясь: полной тишины не дождаться, хватит всего, что было к нашему приходу (уровни сходятся за LODS кадров)
+	curtain_f = curtain_f + 1 if placed and net.online and canvas.first_settled() else 0
+	curtain_ft = curtain_ft + dt if curtain_f else 0.0
+	if curtain_n >= 3 or (curtain_f > WallCanvas.LODS + 1 and curtain_ft > 0.7) or (placed and curtain_t > 20.0 and canvas.known):
+		js_tiles.show()
+		js_tiles = null
+		canvas.hurry = false
+	elif not net.online and curtain_t > 6.0:
+		js_tiles.say("offline")
+	else:
+		js_tiles.say("wall")
 
 func _show_pointer() -> void:
 	var k: String = WallUI.TOOLS[tool_i]
