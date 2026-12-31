@@ -3,3 +3,5 @@ node_modules/
 client/.godot/
 build/
 *.import.tmp
+assets/source_photos/
+__pycache__/

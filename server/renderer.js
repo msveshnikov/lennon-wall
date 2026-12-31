@@ -45,19 +45,25 @@ function createRenderer(sharedDir, wasmFile) {
   cfg.order.forEach((k, i) => bytes(bp, 65536).writeDoubleLE(cfg[k], i * 8));
   x.set_config();
   return {
-    newTile: () => x.tile_new(),
-    freeTile: (t) => x.tile_free(t),
-    clear: (t) => x.tile_clear(t),
-    begin: (t, s) => x.stroke_begin(t, s.tool, s.paint, s.rgb, s.radius, s.seed),
-    /** pts: плоский массив x, y в 1/8 px */
+    /** участок nx x ny плиток, начиная с плитки (tx, ty) */
+    newCanvas: (tx, ty, nx, ny) => x.canvas_new(tx, ty, nx, ny),
+    free: (t) => x.canvas_free(t),
+    clear: (t) => x.canvas_clear(t),
+    begin(t, s) {
+      const b = bytes(x.buf_ptr(), 64), q = s.sten || {};
+      [s.tool, s.variant ?? s.seed & 3, s.paint, s.rgb, s.radius, s.seed, s.angle || 0, s.mirror ? 1 : 0, q.id || 0, q.x || 0, q.y || 0, q.angle || 0, q.size || 0]
+        .forEach((v, i) => b.writeInt32LE(v | 0, i * 4));
+      x.stroke_begin(t);
+    },
+    /** pts: плоский массив x, y в 1/8 px стены */
     points(t, pts) {
       const b = bytes(x.buf_ptr(), 65536);
       for (let i = 0; i < pts.length; i++) b.writeInt32LE(pts[i], i * 4);
       return x.stroke_points(t, pts.length >> 1);
     },
     end: (t) => x.stroke_end(t),
-    webp(t, which) { const n = x.tile_webp(t, which); return Buffer.from(bytes(x.out_ptr(), n)); },
-    raw(t, which) { const p = x.tile_ptr(t, which); return Buffer.from(bytes(p, 256 * 256 * 4)); },
+    webp(t, which, tile = 0) { const n = x.tile_webp(t, tile, which); return Buffer.from(bytes(x.out_ptr(), n)); },
+    raw(t, which, tile = 0) { const p = x.tile_ptr(t, tile, which); return Buffer.from(bytes(p, 256 * 256 * 4)); },
   };
 }
 module.exports = { createRenderer };

@@ -1,13 +1,13 @@
 {
   "_comment": "Общие числа клиента и сервера. Порядок ключей в order менять нельзя без правки renderer/src/lib.rs",
-  "order": ["spray_extent","spray_falloff","spray_spacing","spray_flow","spray_flow_ref","spray_drop_alpha","spray_drop_every","spray_quant","min_alpha",
-            "brush_half_len","brush_half_add","brush_spacing","brush_load_len","brush_alpha","brush_shade_lo","brush_shade_amp","brush_ridge","brush_lag","brush_tex_len",
-            "aero_height","aero_gloss","aero_cover","acryl_height","acryl_gloss","acryl_cover","oil_height","oil_gloss","oil_cover"],
-  "spray_extent": 1.7, "spray_falloff": 2.4, "spray_spacing": 0.2, "spray_flow": 0.2, "spray_flow_ref": 24.0,
-  "spray_drop_alpha": 0.8, "spray_drop_every": 7, "spray_quant": 0.08, "min_alpha": 0.02,
-  "brush_half_len": 0.18, "brush_half_add": 1.5, "brush_spacing": 0.3, "brush_load_len": 34.0, "brush_alpha": 0.42,
-  "brush_shade_lo": 0.86, "brush_shade_amp": 0.2, "brush_ridge": 0.3, "brush_lag": 0.8, "brush_tex_len": 12.0,
-  "aero_height": 0.05, "aero_gloss": 0.25, "aero_cover": 0.12,
-  "acryl_height": 0.4, "acryl_gloss": 0.1, "acryl_cover": 0.75,
-  "oil_height": 0.85, "oil_gloss": 0.85, "oil_cover": 0.85
+  "order": ["spray_extent", "spray_falloff", "spray_spacing", "spray_flow", "spray_flow_ref", "spray_drop_alpha", "spray_drop_every", "spray_quant", "min_alpha", "brush_half_len", "brush_half_add", "brush_spacing", "brush_load_len", "brush_alpha", "brush_shade_lo", "brush_shade_amp", "brush_ridge", "brush_lag", "brush_tex_len", "aero_height", "aero_gloss", "aero_cover", "acryl_height", "acryl_gloss", "acryl_cover", "oil_height", "oil_gloss", "oil_cover", "thin_falloff", "thin_flow", "marker_spacing", "marker_alpha", "chalk_spacing", "chalk_alpha", "chalk_th", "roller_half_len", "roller_half_add", "roller_spacing", "roller_load", "roller_alpha", "roller_pore", "roller_height", "roller_ridge", "splat_alpha", "palm_alpha", "ink_height", "ink_gloss", "ink_cover", "chalk_height", "chalk_gloss", "chalk_cover"],
+  "spray_extent": 1.7, "spray_falloff": 2.4, "spray_spacing": 0.2, "spray_flow": 0.2, "spray_flow_ref": 24.0, "spray_drop_alpha": 0.8,
+  "spray_drop_every": 7, "spray_quant": 0.08, "min_alpha": 0.02, "brush_half_len": 0.18, "brush_half_add": 1.5, "brush_spacing": 0.3,
+  "brush_load_len": 34.0, "brush_alpha": 0.42, "brush_shade_lo": 0.86, "brush_shade_amp": 0.2, "brush_ridge": 0.3, "brush_lag": 0.8,
+  "brush_tex_len": 12.0, "aero_height": 0.05, "aero_gloss": 0.25, "aero_cover": 0.12, "acryl_height": 0.4, "acryl_gloss": 0.1,
+  "acryl_cover": 0.75, "oil_height": 0.85, "oil_gloss": 0.85, "oil_cover": 0.85, "thin_falloff": 6.0, "thin_flow": 2.2,
+  "marker_spacing": 0.22, "marker_alpha": 0.8, "chalk_spacing": 0.3, "chalk_alpha": 0.42, "chalk_th": 0.4, "roller_half_len": 0.16,
+  "roller_half_add": 2.0, "roller_spacing": 0.3, "roller_load": 90.0, "roller_alpha": 0.5, "roller_pore": 0.1, "roller_height": 0.55,
+  "roller_ridge": 0.3, "splat_alpha": 0.98, "palm_alpha": 0.95, "ink_height": 0.02, "ink_gloss": 0.05, "ink_cover": 0.02,
+  "chalk_height": 0.06, "chalk_gloss": 0.0, "chalk_cover": 0.1
 }

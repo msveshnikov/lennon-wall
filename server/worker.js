@@ -10,7 +10,7 @@ const tiles = new Map();
 const spent = new Map();
 
 parentPort.on('message', (m) => {
-  if (m.op === 'open') { tiles.set(m.id, R.newTile()); return; }
+  if (m.op === 'open') { tiles.set(m.id, R.newCanvas(0, 0, 1, 1)); return; }
   const t = tiles.get(m.id);
   if (t === undefined) return;
   const t0 = performance.now();
@@ -19,7 +19,7 @@ parentPort.on('message', (m) => {
     case 'points': R.points(t, m.pts); break;
     case 'end': R.end(t); break;
     case 'clear': R.clear(t); break;
-    case 'close': R.freeTile(t); tiles.delete(m.id); spent.delete(m.id); return;
+    case 'close': R.free(t); tiles.delete(m.id); spent.delete(m.id); return;
     case 'publish': {
       const c = R.webp(t, 0), mm = R.webp(t, 1);
       const ms = +((spent.get(m.id) || 0) + performance.now() - t0).toFixed(1);

@@ -1,11 +1,11 @@
-//! Эталонная отрисовка плитки. Формулы описаны в BRUSH_SPEC.md.
+//! Эталонная отрисовка плиток стены. Формулы описаны в BRUSH_SPEC.md.
 //! Парные файлы клиента: client/shaders/dab.gdshader (отпечаток), client/scripts/stroke_path.gd (путь).
 //! Менять только вместе.
 
 const TILE: usize = 256;
-const ATLAS_W: usize = 1536;
-const ATLAS_H: usize = 1024;
-const CFG_LEN: usize = 28;
+const ATLAS_W: usize = 2048;
+const ATLAS_H: usize = 1536;
+const CFG_LEN: usize = 51;
 
 #[derive(Clone, Copy, Default)]
 struct Paint {
@@ -35,7 +35,24 @@ struct Cfg {
     ridge: f32,
     lag: f32,
     tex_len: f32,
-    paints: [Paint; 3],
+    paints: [Paint; 5],
+    thin_falloff: f32,
+    thin_flow: f64,
+    marker_spacing: f64,
+    marker_alpha: f32,
+    chalk_spacing: f64,
+    chalk_alpha: f32,
+    chalk_th: f32,
+    roller_half_len: f64,
+    roller_half_add: f64,
+    roller_spacing: f64,
+    roller_load: f64,
+    roller_alpha: f32,
+    roller_pore: f32,
+    roller_height: f32,
+    roller_ridge: f32,
+    splat_alpha: f32,
+    palm_alpha: f32,
 }
 
 /// Один отпечаток. Те же поля клиент кладёт в вершины.
@@ -48,11 +65,27 @@ struct Dab {
     dist: f32,
     amount: f32,
     rnd: u32,
+    r8: u32,
+}
+
+/// Трафарет: центр, поворот, сторона картона в пикселях стены
+#[derive(Clone, Copy)]
+struct Stencil {
+    id: i32,
+    x: f64,
+    y: f64,
+    c: f64,
+    s: f64,
+    size: f64,
 }
 
 struct Stroke {
     tool: u32,
+    variant: u32, // щетина; у баллончика 1 = тонкая насадка
     paint: usize,
+    dir: (f64, f64), // куда смотрит ладонь
+    mirror: bool,
+    sten: Option<Stencil>,
     rgb: [f32; 3],
     r: f64,
     seed: u32,
@@ -67,14 +100,22 @@ struct Stroke {
 struct Tile {
     color: Vec<u8>,
     mat: Vec<u8>,
+}
+
+/// Участок стены: nx x ny плиток, начиная с плитки (tx, ty)
+struct Canvas {
+    tx: i32,
+    ty: i32,
+    nx: i32,
+    ny: i32,
+    tiles: Vec<Tile>,
     stroke: Option<Stroke>,
-    dabs: u32,
 }
 
 struct State {
     cfg: Cfg,
     atlas: Vec<u8>,
-    tiles: Vec<Option<Tile>>,
+    canvases: Vec<Option<Canvas>>,
     out: Vec<u8>,
     buf: Vec<u8>,
 }
@@ -88,7 +129,7 @@ fn st() -> &'static mut State {
         STATE.get_or_insert_with(|| State {
             cfg: Cfg::default(),
             atlas: vec![0; ATLAS_W * ATLAS_H],
-            tiles: Vec::new(),
+            canvases: Vec::new(),
             out: Vec::new(),
             buf: vec![0; 65536],
         })
@@ -151,6 +192,19 @@ fn sample(atlas: &[u8], x0: i32, w0: i32, h0: i32, variant: i32, lod: usize, u: 
     a * (1.0 - ty) + b * ty
 }
 
+/// Квадратный участок n x n, p в текселях; wrap: повтор в обе стороны
+fn patch(atlas: &[u8], x0: i32, y0: i32, n: i32, px: f32, py: f32, wrap: bool) -> f32 {
+    let (px, py) = (px - 0.5, py - 0.5);
+    let (fx, fy) = (px.floor(), py.floor());
+    let (tx, ty) = (px - fx, py - fy);
+    let (ix, iy) = (fx as i32, fy as i32);
+    let g = |v: i32| if wrap { v & (n - 1) } else { v.clamp(0, n - 1) };
+    let (xa, xb, ya, yb) = (x0 + g(ix), x0 + g(ix + 1), y0 + g(iy), y0 + g(iy + 1));
+    let a = texel(atlas, xa, ya) * (1.0 - tx) + texel(atlas, xb, ya) * tx;
+    let b = texel(atlas, xa, yb) * (1.0 - tx) + texel(atlas, xb, yb) * tx;
+    a * (1.0 - ty) + b * ty
+}
+
 /// Как смешивание видеокарты: premultiplied over, округление до 8 бит после каждого отпечатка
 fn blend(dst: &mut [u8], src: [f32; 4]) {
     let k = 1.0 - src[3];
@@ -160,124 +214,225 @@ fn blend(dst: &mut [u8], src: [f32; 4]) {
     }
 }
 
-fn draw_dab(cfg: &Cfg, atlas: &[u8], color: &mut [u8], mat: &mut [u8], s: &Stroke, d: &Dab) {
-    let r = s.r as f32;
-    let paint = cfg.paints[s.paint];
-    let ext = if s.tool == 0 {
-        (r * cfg.spray_extent + 1.0, r * cfg.spray_extent + 1.0)
-    } else {
-        let hl = (s.r * cfg.half_len + cfg.half_add) as f32;
-        let a = hl * (1.0 + cfg.lag) + 1.0;
-        let b = r + 1.0;
-        (d.dx.abs() * a + d.dy.abs() * b, d.dy.abs() * a + d.dx.abs() * b)
-    };
-    let t = TILE as f32;
-    let x0 = (d.x - ext.0).floor().clamp(0.0, t) as usize;
-    let x1 = (d.x + ext.0).ceil().clamp(0.0, t) as usize;
-    let y0 = (d.y - ext.1).floor().clamp(0.0, t) as usize;
-    let y1 = (d.y + ext.1).ceil().clamp(0.0, t) as usize;
-    let variant = (d.rnd & 3) as i32;
-    let stroke_variant = (s.seed & 3) as i32;
+/// Насколько далеко отпечаток достаёт по x и y
+fn extent(cfg: &Cfg, s: &Stroke, d: &Dab) -> (f32, f32) {
+    let r = d.r8 as f32 / 8.0;
+    match s.tool {
+        0 => (r * cfg.spray_extent + 1.0, r * cfg.spray_extent + 1.0),
+        1 | 4 => {
+            let a = if s.tool == 1 {
+                (r * cfg.half_len as f32 + cfg.half_add as f32) * (1.0 + cfg.lag) + 1.0
+            } else {
+                r * cfg.roller_half_len as f32 + cfg.roller_half_add as f32 + 1.0
+            };
+            let b = r + 1.0;
+            (d.dx.abs() * a + d.dy.abs() * b, d.dy.abs() * a + d.dx.abs() * b)
+        }
+        6 => (r * 1.42 + 1.0, r * 1.42 + 1.0),
+        _ => (r + 2.0, r + 2.0),
+    }
+}
 
-    let spray = s.tool == 0;
+fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &Stroke, d: &Dab) {
+    let r = d.r8 as f32 / 8.0;
+    let ext = extent(cfg, s, d);
+    let t = TILE as f32;
+    let (lx, ly) = (d.x - ox0 as f32, d.y - oy0 as f32);
+    let x0 = (lx - ext.0).floor().clamp(0.0, t) as i32;
+    let x1 = (lx + ext.0).ceil().clamp(0.0, t) as i32;
+    let y0 = (ly - ext.1).floor().clamp(0.0, t) as i32;
+    let y1 = (ly + ext.1).ceil().clamp(0.0, t) as i32;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    let rgb0 = s.rgb;
+    let sv = s.variant as i32;
     let ang = ((d.rnd >> 2) & 1023) as f32 * (6.2831853 / 1024.0);
     let (sa, ca) = ang.sin_cos();
     let has_drops = (d.rnd >> 12) % cfg.spray_drop_every == 0;
     let drop_lod = lod_for(256.0 / (2.0 * cfg.spray_extent * r));
     let bristle_lod = lod_for(128.0 / r);
-    let hl = (s.r * cfg.half_len + cfg.half_add) as f32;
+    let fall = if s.variant & 1 == 1 { cfg.thin_falloff } else { cfg.spray_falloff };
+    let q1 = 1.0 - d.amount;
+    let th = 1.1 * q1 * q1;
 
-    for py in y0..y1 {
-        for px in x0..x1 {
-            let ox = px as f32 + 0.5 - d.x;
-            let oy = py as f32 + 0.5 - d.y;
-            let (a, b);
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let (gx, gy) = (ox0 + i, oy0 + j);
+            let ox = gx as f32 + 0.5 - d.x;
+            let oy = gy as f32 + 0.5 - d.y;
+            let mut paint = cfg.paints[s.paint];
+            let a: f32;
+            let mut b = 1.0f32;
             let mut h = paint.height;
             let mut cover_old = paint.cover;
-            if spray {
-                let q = (ox * ox + oy * oy).sqrt() / r;
-                if q >= cfg.spray_extent {
-                    continue;
+            let mut rgb = rgb0;
+
+            let mut mask = 1.0f32;
+            if let Some(t) = &s.sten {
+                let (dx, dy) = ((gx as f64 + 0.5 - t.x) / t.size, (gy as f64 + 0.5 - t.y) / t.size);
+                let u = (dx * t.c + dy * t.s + 0.5) as f32;
+                let v = (-dx * t.s + dy * t.c + 0.5) as f32;
+                if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+                    let q = patch(atlas, 1536 + ((t.id - 1) & 1) * 256, ((t.id - 1) >> 1) * 256, 256, u * 256.0, v * 256.0, false);
+                    let ds = (q - 0.5) * 0.25 * t.size as f32;
+                    mask = if s.tool == 0 {
+                        smoothstep(-1.5, 1.5, ds).max(0.3 * (ds.min(0.0) / 5.0).exp())
+                    } else {
+                        smoothstep(-0.8, 0.8, ds)
+                    };
                 }
-                let hs = hash(px as u32, py as u32, d.rnd);
-                let n = (hs >> 16) as f32 / 65536.0;
-                let mist = d.amount
-                    * (-cfg.spray_falloff * q * q).exp()
-                    * (1.0 - smoothstep(cfg.spray_extent * 0.7, cfg.spray_extent, q));
-                // Случайное округление: в пиксель попадает либо заметная порция, либо ничего
-                let mist = (mist / cfg.spray_quant + n).floor() * cfg.spray_quant;
-                let mut drop = 0.0;
-                if has_drops {
-                    let k = 0.5 / (r * cfg.spray_extent);
-                    let u = (ox * ca - oy * sa) * k + 0.5;
-                    let v = (ox * sa + oy * ca) * k + 0.5;
-                    drop = sample(atlas, 0, 256, 256, variant, drop_lod, u, v, false) * cfg.spray_drop_alpha;
+            }
+            let tooth = texel(atlas, gx & 511, 1024 + (gy & 511));
+            let u = ox * d.dx + oy * d.dy;
+            let vp = oy * d.dx - ox * d.dy;
+
+            match s.tool {
+                0 => {
+                    let q = (ox * ox + oy * oy).sqrt() / r;
+                    if q >= cfg.spray_extent {
+                        continue;
+                    }
+                    let hs = hash(gx as u32, gy as u32, d.rnd);
+                    let n = (hs >> 16) as f32 / 65536.0;
+                    let mist = d.amount * (-fall * q * q).exp() * (1.0 - smoothstep(cfg.spray_extent * 0.7, cfg.spray_extent, q)) * mask;
+                    // Случайное округление: в пиксель попадает либо заметная порция, либо ничего
+                    let mist = (mist / cfg.spray_quant + n).floor() * cfg.spray_quant;
+                    let mut drop = 0.0;
+                    if has_drops {
+                        let k = 0.5 / (r * cfg.spray_extent);
+                        let uu = (ox * ca - oy * sa) * k + 0.5;
+                        let vv = (ox * sa + oy * ca) * k + 0.5;
+                        drop = sample(atlas, 0, 256, 256, (d.rnd & 3) as i32, drop_lod, uu, vv, false) * cfg.spray_drop_alpha * mask;
+                    }
+                    a = 1.0 - (1.0 - mist.min(1.0)) * (1.0 - drop);
+                    cover_old = if (hs & 65535) as f32 / 65536.0 < paint.cover { 1.0 } else { 0.0 };
                 }
-                a = 1.0 - (1.0 - mist) * (1.0 - drop);
-                cover_old = if (hs & 65535) as f32 / 65536.0 < paint.cover { 1.0 } else { 0.0 };
-                b = 1.0;
-            } else {
-                let u = ox * d.dx + oy * d.dy;
-                let v = (oy * d.dx - ox * d.dy) / r;
-                let av = v.abs();
-                if av >= 1.0 {
-                    continue;
+                1 => {
+                    let hl = r * cfg.half_len as f32 + cfg.half_add as f32;
+                    let v = vp / r;
+                    let av = v.abs();
+                    if av >= 1.0 {
+                        continue;
+                    }
+                    let vv = v * 0.5 + 0.5;
+                    let tip = sample(atlas, 512, 512, 256, (sv + 1) & 3, bristle_lod, 0.5, vv, true);
+                    let along = (u + (tip - 0.5) * 2.0 * cfg.lag * hl).abs() / hl;
+                    if along >= 1.0 {
+                        continue;
+                    }
+                    let bb = sample(atlas, 512, 512, 256, sv, bristle_lod, (d.dist + u) / (r * cfg.tex_len), vv, true);
+                    let cover = smoothstep(th - 0.1, th + 0.1, bb);
+                    let edge = 1.0 - smoothstep(0.86 - 1.5 / r, 1.0, av + 0.1 * (1.0 - bb));
+                    a = cfg.alpha * cover * edge * (1.0 - smoothstep(0.5, 1.0, along)) * mask;
+                    b = cfg.shade_lo + cfg.shade_amp * bb;
+                    h = (paint.height * (0.25 + 0.75 * bb + cfg.ridge * smoothstep(0.55, 0.85, av))).min(1.0);
                 }
-                let vv = v * 0.5 + 0.5;
-                let tip = sample(atlas, 512, 512, 256, (stroke_variant + 1) & 3, bristle_lod, 0.5, vv, true);
-                let along = (u + (tip - 0.5) * 2.0 * cfg.lag * hl).abs() / hl;
-                if along >= 1.0 {
-                    continue;
+                4 => {
+                    let hl = r * cfg.roller_half_len as f32 + cfg.roller_half_add as f32;
+                    let av = (vp / r).abs();
+                    let along = u.abs() / hl;
+                    if av >= 1.0 || along >= 1.0 {
+                        continue;
+                    }
+                    let nap = patch(atlas, 1280, 1024, 128, d.dist + u, vp, true);
+                    let cover = smoothstep(th - 0.15, th + 0.15, nap * 0.6 + tooth * 0.4);
+                    let pore = smoothstep(cfg.roller_pore - 0.06, cfg.roller_pore + 0.06, tooth);
+                    let edge = 1.0 - smoothstep(0.97 - 2.0 / r, 1.0, av + 0.05 * nap);
+                    a = cfg.roller_alpha * cover * pore * edge * (1.0 - smoothstep(0.5, 1.0, along)) * mask;
+                    b = 0.95 + 0.08 * nap;
+                    h = (paint.height * cfg.roller_height * (0.45 + 0.75 * nap + cfg.roller_ridge * smoothstep(0.92, 0.97, av))).min(1.0);
                 }
-                let bb = sample(atlas, 512, 512, 256, stroke_variant, bristle_lod, (d.dist + u) / (r * cfg.tex_len), vv, true);
-                let q = 1.0 - d.amount;
-                let th = 1.1 * q * q;
-                let cover = smoothstep(th - 0.1, th + 0.1, bb);
-                let edge = 1.0 - smoothstep(0.86 - 1.5 / r, 1.0, av + 0.1 * (1.0 - bb));
-                a = cfg.alpha * cover * edge * (1.0 - smoothstep(0.5, 1.0, along));
-                b = cfg.shade_lo + cfg.shade_amp * bb;
-                h = (paint.height * (0.25 + 0.75 * bb + cfg.ridge * smoothstep(0.55, 0.85, av))).min(1.0);
+                2 => {
+                    let q = (ox * ox + oy * oy).sqrt();
+                    if q >= r + 1.0 {
+                        continue;
+                    }
+                    a = cfg.marker_alpha * (1.0 - smoothstep(r - 1.0, r + 0.6, q)) * mask;
+                    let v = vp / r;
+                    let bb = sample(atlas, 512, 512, 256, sv, 2, (d.dist + u) / 256.0, (v * 0.5 + 0.5).clamp(0.0, 1.0), true);
+                    b = 0.94 + 0.08 * bb;
+                    h = paint.height * (1.0 - 0.4 * q * q / (r * r + 2.0));
+                }
+                3 => {
+                    let q = (ox * ox + oy * oy).sqrt() / r;
+                    if q >= 1.0 {
+                        continue;
+                    }
+                    let n = (hash(gx as u32, gy as u32, d.rnd) >> 16) as f32 / 65536.0;
+                    let g = tooth + (n - 0.5) * 0.4 + (smoothstep(0.0, 0.5, 1.0 - q) - 1.0) * 0.55;
+                    a = cfg.chalk_alpha * smoothstep(cfg.chalk_th - 0.1, cfg.chalk_th + 0.1, g) * mask;
+                    for c in rgb.iter_mut() {
+                        *c = *c * 0.88 + 0.12;
+                    }
+                }
+                5 => {
+                    let uu = (ox * ca - oy * sa) / (2.0 * r) + 0.5;
+                    let vv = (ox * sa + oy * ca) / (2.0 * r) + 0.5;
+                    if uu <= 0.0 || vv <= 0.0 || uu >= 1.0 || vv >= 1.0 {
+                        continue;
+                    }
+                    let q = patch(atlas, 512 + ((d.rnd & 3) % 3) as i32 * 256, 1024, 256, uu * 256.0, vv * 256.0, false);
+                    let ds = (q - 0.5) * 0.5 * r;
+                    a = cfg.splat_alpha * smoothstep(-0.8, 0.8, ds) * mask;
+                    let e = (ds - 3.5) / 4.0;
+                    h = (paint.height * (0.7 + 0.9 * (-e * e).exp())).min(1.0);
+                    paint.gloss += 0.25;
+                }
+                _ => {
+                    let uu = (if d.amount < 0.0 { -u } else { u }) / (2.0 * r) + 0.5;
+                    let vv = vp / (2.0 * r) + 0.5;
+                    if uu <= 0.0 || vv <= 0.0 || uu >= 1.0 || vv >= 1.0 {
+                        continue;
+                    }
+                    let q = patch(atlas, 512 + (d.rnd % 6) as i32 * 128, 1280, 128, uu * 128.0, vv * 128.0, false);
+                    let ds = (q - 0.5) * 0.5 * r;
+                    let (o1, o2) = (((d.rnd >> 4) & 255) as f32 * 2.0, ((d.rnd >> 12) & 255) as f32 * 2.0);
+                    let bb = tooth * 0.4 + patch(atlas, 0, 1024, 512, gx as f32 * 0.22 + o1, gy as f32 * 0.22 + o2, true) * 0.6;
+                    let tp = 0.14 + 0.02 * ((d.rnd >> 9) & 7) as f32;
+                    a = cfg.palm_alpha * smoothstep(-0.7, 0.9, ds) * smoothstep(tp - 0.12, tp + 0.12, bb);
+                    let e = (ds - 1.5) / 2.0;
+                    h = (paint.height * (0.4 + 0.8 * (-e * e).exp() + 0.2 * bb)).min(1.0);
+                    b = 0.93 + 0.1 * bb;
+                    paint.gloss += 0.15;
+                }
             }
             if a < cfg.min_alpha {
                 continue;
             }
-            let i = (py * TILE + px) * 4;
-            let c = [
-                (s.rgb[0] * b).min(1.0) * a,
-                (s.rgb[1] * b).min(1.0) * a,
-                (s.rgb[2] * b).min(1.0) * a,
-                a,
-            ];
-            blend(&mut color[i..i + 4], c);
+            let k = (j as usize * TILE + i as usize) * 4;
+            let c = [(rgb[0] * b).min(1.0) * a, (rgb[1] * b).min(1.0) * a, (rgb[2] * b).min(1.0) * a, a];
+            blend(&mut tile.color[k..k + 4], c);
             let m = a * cover_old;
-            blend(&mut mat[i..i + 4], [h * m, paint.gloss * m, 0.0, m]);
+            blend(&mut tile.mat[k..k + 4], [h * m, paint.gloss * m, 0.0, m]);
         }
-    }
-}
-
-impl Tile {
-    fn new() -> Tile {
-        Tile { color: vec![0; TILE * TILE * 4], mat: vec![0; TILE * TILE * 4], stroke: None, dabs: 0 }
     }
 }
 
 /// Путь мазка: точки -> отпечатки. Состояние живёт между порциями.
 impl Stroke {
     fn amount(&self, cfg: &Cfg) -> f64 {
-        if self.tool == 0 {
-            cfg.spray_flow * 2.0 * cfg.spray_flow_ref / (cfg.spray_flow_ref + self.r)
-        } else {
-            (1.0 - self.dist / (cfg.load_len * self.r)).max(0.0)
+        match self.tool {
+            0 => {
+                let k = if self.variant & 1 == 1 { cfg.thin_flow } else { 1.0 };
+                cfg.spray_flow * k * 2.0 * cfg.spray_flow_ref / (cfg.spray_flow_ref + self.r)
+            }
+            1 => (1.0 - self.dist / (cfg.load_len * self.r)).max(0.0),
+            4 => (1.0 - self.dist / (cfg.roller_load * self.r)).max(0.0),
+            6 => if self.mirror { -1.0 } else { 1.0 },
+            _ => 1.0,
         }
     }
     fn step(&self, cfg: &Cfg) -> f64 {
-        if self.tool == 0 {
-            (self.r * cfg.spray_spacing).max(0.75)
-        } else {
-            (self.r * cfg.half_len + cfg.half_add) * cfg.spacing
+        match self.tool {
+            0 => (self.r * cfg.spray_spacing).max(0.75),
+            1 => (self.r * cfg.half_len + cfg.half_add) * cfg.spacing,
+            2 => (self.r * cfg.marker_spacing).max(0.5),
+            3 => (self.r * cfg.chalk_spacing).max(0.5),
+            _ => (self.r * cfg.roller_half_len + cfg.roller_half_add) * cfg.roller_spacing,
         }
     }
-    fn emit(&mut self, cfg: &Cfg, x: f64, y: f64, dx: f64, dy: f64, out: &mut Vec<Dab>) {
+    fn emit(&mut self, cfg: &Cfg, x: f64, y: f64, dx: f64, dy: f64, r: f64, out: &mut Vec<Dab>) {
         let rnd = hash(self.k, 77, self.seed) & 0x7fffff;
         out.push(Dab {
             x: x as f32,
@@ -287,6 +442,7 @@ impl Stroke {
             dist: self.dist as f32,
             amount: self.amount(cfg) as f32,
             rnd,
+            r8: (r * 8.0 + 0.5).floor() as u32,
         });
         self.k += 1;
     }
@@ -303,10 +459,23 @@ impl Stroke {
             t += self.need;
             self.dist += self.need;
             self.need = step;
-            self.emit(cfg, ax + dx * t, ay + dy * t, dx, dy, out);
+            self.emit(cfg, ax + dx * t, ay + dy * t, dx, dy, self.r, out);
         }
         self.need -= len - t;
         self.dist += len - t;
+    }
+    /// Ведро: клякса и брызги вокруг
+    fn splat(&mut self, cfg: &Cfg, x: f64, y: f64, out: &mut Vec<Dab>) {
+        self.emit(cfg, x, y, 1.0, 0.0, self.r, out);
+        let n = 10 + hash(1, 5, self.seed) % 9;
+        for i in 0..n {
+            let (a, b) = (hash(i, 11, self.seed), hash(i, 12, self.seed));
+            let ang = (a & 4095) as f64 * (std::f64::consts::TAU / 4096.0);
+            let far = self.r * (0.75 + 0.75 * ((a >> 12) & 1023) as f64 / 1024.0);
+            let q = (b & 1023) as f64 / 1024.0;
+            let r = (self.r * (0.03 + 0.10 * q * q)).max(2.0);
+            self.emit(cfg, x + ang.cos() * far, y + ang.sin() * far, 1.0, 0.0, r, out);
+        }
     }
     fn point(&mut self, cfg: &Cfg, x: f64, y: f64, out: &mut Vec<Dab>) {
         self.n_points += 1;
@@ -314,16 +483,24 @@ impl Stroke {
             self.last = (x, y);
             self.cur = (x, y);
             self.need = 0.0;
-            if self.tool == 0 {
-                self.emit(cfg, x, y, 1.0, 0.0, out);
-                self.need = self.step(cfg);
+            match self.tool {
+                0 | 2 | 3 => {
+                    self.emit(cfg, x, y, 1.0, 0.0, self.r, out);
+                    self.need = self.step(cfg);
+                }
+                5 => self.splat(cfg, x, y, out),
+                6 => self.emit(cfg, x, y, self.dir.0, self.dir.1, self.r, out),
+                _ => {}
             }
+            return;
+        }
+        if self.tool >= 5 {
             return;
         }
         let (lx, ly) = self.last;
         if x == lx && y == ly {
             if self.tool == 0 {
-                self.emit(cfg, self.cur.0, self.cur.1, 1.0, 0.0, out);
+                self.emit(cfg, self.cur.0, self.cur.1, 1.0, 0.0, self.r, out);
             }
             return;
         }
@@ -348,14 +525,14 @@ impl Stroke {
         self.last = (x, y);
     }
     fn end(&mut self, cfg: &Cfg, out: &mut Vec<Dab>) {
-        if self.n_points == 0 {
+        if self.n_points == 0 || self.tool >= 5 {
             return;
         }
         let (cx, cy) = self.cur;
         let (lx, ly) = self.last;
         self.line(cfg, cx, cy, lx, ly, out);
         if self.k == 0 {
-            // Одиночное касание кистью: короткий мазок сверху вниз
+            // Одиночное касание кистью или валиком: короткий мазок сверху вниз
             let q = self.r * 0.5;
             self.line(cfg, lx, ly - q, lx, ly + q, out);
         }
@@ -364,15 +541,25 @@ impl Stroke {
 
 fn run(id: usize, f: impl FnOnce(&Cfg, &mut Stroke, &mut Vec<Dab>)) -> u32 {
     let s = st();
-    let Some(Some(tile)) = s.tiles.get_mut(id) else { return 0 };
-    let Some(mut stroke) = tile.stroke.take() else { return 0 };
+    let Some(Some(cv)) = s.canvases.get_mut(id) else { return 0 };
+    let Some(mut stroke) = cv.stroke.take() else { return 0 };
     let mut dabs = Vec::new();
     f(&s.cfg, &mut stroke, &mut dabs);
+    let n = TILE as f32;
     for d in &dabs {
-        draw_dab(&s.cfg, &s.atlas, &mut tile.color, &mut tile.mat, &stroke, d);
+        let e = extent(&s.cfg, &stroke, d);
+        let x0 = (((d.x - e.0) / n).floor() as i32 - cv.tx).max(0);
+        let x1 = (((d.x + e.0) / n).floor() as i32 - cv.tx).min(cv.nx - 1);
+        let y0 = (((d.y - e.1) / n).floor() as i32 - cv.ty).max(0);
+        let y1 = (((d.y + e.1) / n).floor() as i32 - cv.ty).min(cv.ny - 1);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let t = &mut cv.tiles[(y * cv.nx + x) as usize];
+                draw_dab(&s.cfg, &s.atlas, t, (cv.tx + x) * TILE as i32, (cv.ty + y) * TILE as i32, &stroke, d);
+            }
+        }
     }
-    tile.dabs += dabs.len() as u32;
-    tile.stroke = Some(stroke);
+    cv.stroke = Some(stroke);
     dabs.len() as u32
 }
 
@@ -417,47 +604,83 @@ pub extern "C" fn set_config() {
         ridge: c[16] as f32,
         lag: c[17] as f32,
         tex_len: c[18] as f32,
-        paints: [paint(19), paint(22), paint(25)],
+        paints: [paint(19), paint(22), paint(25), paint(45), paint(48)],
+        thin_falloff: c[28] as f32,
+        thin_flow: c[29],
+        marker_spacing: c[30],
+        marker_alpha: c[31] as f32,
+        chalk_spacing: c[32],
+        chalk_alpha: c[33] as f32,
+        chalk_th: c[34] as f32,
+        roller_half_len: c[35],
+        roller_half_add: c[36],
+        roller_spacing: c[37],
+        roller_load: c[38],
+        roller_alpha: c[39] as f32,
+        roller_pore: c[40] as f32,
+        roller_height: c[41] as f32,
+        roller_ridge: c[42] as f32,
+        splat_alpha: c[43] as f32,
+        palm_alpha: c[44] as f32,
     };
 }
 
+/// Пустой участок nx x ny плиток, начиная с (tx, ty)
 #[no_mangle]
-pub extern "C" fn tile_new() -> u32 {
-    let s = st();
-    if let Some(i) = s.tiles.iter().position(|t| t.is_none()) {
-        s.tiles[i] = Some(Tile::new());
+pub extern "C" fn canvas_new(tx: i32, ty: i32, nx: i32, ny: i32) -> u32 {
+    let tiles = (0..nx * ny).map(|_| Tile { color: vec![0; TILE * TILE * 4], mat: vec![0; TILE * TILE * 4] }).collect();
+    let c = Some(Canvas { tx, ty, nx, ny, tiles, stroke: None });
+    let v = &mut st().canvases;
+    if let Some(i) = v.iter().position(|t| t.is_none()) {
+        v[i] = c;
         return i as u32;
     }
-    s.tiles.push(Some(Tile::new()));
-    s.tiles.len() as u32 - 1
+    v.push(c);
+    v.len() as u32 - 1
 }
 #[no_mangle]
-pub extern "C" fn tile_free(id: u32) {
-    if let Some(t) = st().tiles.get_mut(id as usize) {
+pub extern "C" fn canvas_free(id: u32) {
+    if let Some(t) = st().canvases.get_mut(id as usize) {
         *t = None;
     }
 }
 #[no_mangle]
-pub extern "C" fn tile_clear(id: u32) {
-    if let Some(Some(t)) = st().tiles.get_mut(id as usize) {
-        *t = Tile::new();
+pub extern "C" fn canvas_clear(id: u32) {
+    if let Some(Some(c)) = st().canvases.get_mut(id as usize) {
+        c.stroke = None;
+        for t in &mut c.tiles {
+            t.color.fill(0);
+            t.mat.fill(0);
+        }
     }
 }
 
-/// radius в 1/8 px
+/// Мазок, 13 чисел i32 LE в buf: инструмент, вариант, краска, rgb, радиус (1/8 px), seed, угол ладони (1/1024 оборота), зеркало,
+/// трафарет (0 нет), его центр x, y (1/8 px), угол (1/1024 оборота), сторона (px)
 #[no_mangle]
-pub extern "C" fn stroke_begin(id: u32, tool: u32, paint: u32, rgb: u32, radius: u32, seed: u32) {
-    if let Some(Some(t)) = st().tiles.get_mut(id as usize) {
+pub extern "C" fn stroke_begin(id: u32) {
+    let s = st();
+    let p: Vec<i32> = (0..13).map(|i| i32::from_le_bytes(s.buf[i * 4..i * 4 + 4].try_into().unwrap())).collect();
+    let turn = |v: i32| v as f64 * (std::f64::consts::TAU / 1024.0);
+    let c = |sh: i32| ((p[3] >> sh) & 255) as f32 / 255.0;
+    if let Some(Some(t)) = s.canvases.get_mut(id as usize) {
         t.stroke = Some(Stroke {
-            tool,
-            paint: (paint as usize).min(2),
-            rgb: [
-                ((rgb >> 16) & 255) as f32 / 255.0,
-                ((rgb >> 8) & 255) as f32 / 255.0,
-                (rgb & 255) as f32 / 255.0,
-            ],
-            r: radius as f64 / 8.0,
-            seed,
+            tool: p[0] as u32 % 7,
+            variant: p[1] as u32 & 3,
+            paint: (p[2] as usize).min(4),
+            rgb: [c(16), c(8), c(0)],
+            r: p[4] as f64 / 8.0,
+            seed: p[5] as u32,
+            dir: (turn(p[6]).cos(), turn(p[6]).sin()),
+            mirror: p[7] != 0,
+            sten: (p[8] >= 1 && p[8] <= 7 && p[12] > 0).then(|| Stencil {
+                id: p[8],
+                x: p[9] as f64 / 8.0,
+                y: p[10] as f64 / 8.0,
+                c: turn(p[11]).cos(),
+                s: turn(p[11]).sin(),
+                size: p[12] as f64,
+            }),
             n_points: 0,
             last: (0.0, 0.0),
             cur: (0.0, 0.0),
@@ -468,7 +691,7 @@ pub extern "C" fn stroke_begin(id: u32, tool: u32, paint: u32, rgb: u32, radius:
     }
 }
 
-/// n точек i32 x, i32 y (1/8 px) в buf
+/// n точек i32 x, i32 y (1/8 px стены) в buf
 #[no_mangle]
 pub extern "C" fn stroke_points(id: u32, n: u32) -> u32 {
     let pts: Vec<(f64, f64)> = {
@@ -485,17 +708,18 @@ pub extern "C" fn stroke_points(id: u32, n: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn stroke_end(id: u32) -> u32 {
     let n = run(id as usize, |cfg, s, out| s.end(cfg, out));
-    if let Some(Some(t)) = st().tiles.get_mut(id as usize) {
+    if let Some(Some(t)) = st().canvases.get_mut(id as usize) {
         t.stroke = None;
     }
     n
 }
 
-/// which: 0 цвет, 1 материал. Возвращает длину WebP без потерь, данные по out_ptr()
+/// tile: номер внутри участка; which: 0 цвет, 1 материал. Возвращает длину WebP без потерь, данные по out_ptr()
 #[no_mangle]
-pub extern "C" fn tile_webp(id: u32, which: u32) -> u32 {
+pub extern "C" fn tile_webp(id: u32, tile: u32, which: u32) -> u32 {
     let s = st();
-    let Some(Some(t)) = s.tiles.get(id as usize) else { return 0 };
+    let Some(Some(c)) = s.canvases.get(id as usize) else { return 0 };
+    let Some(t) = c.tiles.get(tile as usize) else { return 0 };
     let data = if which == 0 { &t.color } else { &t.mat };
     s.out.clear();
     let enc = image_webp::WebPEncoder::new(&mut s.out);
@@ -510,9 +734,12 @@ pub extern "C" fn out_ptr() -> *const u8 {
 }
 /// Сырые RGBA для тестов
 #[no_mangle]
-pub extern "C" fn tile_ptr(id: u32, which: u32) -> *const u8 {
-    match st().tiles.get(id as usize) {
-        Some(Some(t)) => if which == 0 { t.color.as_ptr() } else { t.mat.as_ptr() },
+pub extern "C" fn tile_ptr(id: u32, tile: u32, which: u32) -> *const u8 {
+    match st().canvases.get(id as usize) {
+        Some(Some(c)) if (tile as usize) < c.tiles.len() => {
+            let t = &c.tiles[tile as usize];
+            if which == 0 { t.color.as_ptr() } else { t.mat.as_ptr() }
+        }
         _ => std::ptr::null(),
     }
 }
