@@ -1,571 +1,706 @@
-extends Control
-## Этап 0: одна плитка, баллончик и кисть. Клиент рисует сразу, сервер рисует эталон,
-## раз в несколько секунд плитка клиента плавно заменяется плиткой сервера.
+extends Node
+## Этап 1: вся стена для одного. Ввод, инструменты, трафарет, отмена. Связь с сервером только для замеров.
 
-const CHUNK_SEC := 0.05
+const GESTURE_MS := 120        # второй палец за это время = жест, а не мазок
 const HOLD_SEC := 0.033
-const FADE_SEC := 0.25
-const COLORS := ["17141f", "ffffff", "d8232f", "f0641e", "f2c51d", "2fae4a", "0f6b4f", "18a6c4", "1b4fae", "6a3aa8", "e0379a", "7a4a2a"]
-const TOOLS := [[0, 0], [1, 1], [1, 2]]  # инструмент, краска
-const TXT := {
-	"ru": {"spray": "Баллончик", "acryl": "Кисть, акрил", "oil": "Кисть, масло", "clear": "Очистить", "cmp": "Сравнить",
-		"test": "Тест", "size": "Размер", "off": "нет связи", "phone": "СЛОЙ БРАУЗЕРА", "server": "СЛОЙ СЕРВЕРА", "diff": "отличие",
-		"nocmp": "Сначала порисуй и подожди пару секунд", "fps": "к/с", "worst": "худший кадр", "ms": "мс", "tile": "плитка"},
-	"en": {"spray": "Spray can", "acryl": "Brush, acrylic", "oil": "Brush, oil", "clear": "Clear", "cmp": "Compare",
-		"test": "Test", "size": "Size", "off": "offline", "phone": "BROWSER LAYER", "server": "SERVER LAYER", "diff": "difference",
-		"nocmp": "Paint something and wait a couple of seconds", "fps": "fps", "worst": "worst frame", "ms": "ms", "tile": "tile"},
+const BUCKET_PAUSE := 2.0
+const MIN_LINE := 3.0          # тоньше стольких точек экрана не рисуем
+# инструмент мазка, краска, радиус в пикселях стены: от, до, сначала
+const TOOLS := {
+	"spray": [StrokePath.SPRAY, StrokePath.AERO, 14.0, 110.0, 34.0], "thin": [StrokePath.SPRAY, StrokePath.AERO, 3.0, 22.0, 7.0],
+	"marker": [StrokePath.MARKER, StrokePath.INK, 2.5, 16.0, 6.0], "chalk": [StrokePath.CHALK, StrokePath.CHALKY, 5.0, 26.0, 11.0],
+	"brush": [StrokePath.BRUSH, StrokePath.ACRYL, 5.0, 70.0, 24.0], "roller": [StrokePath.ROLLER, StrokePath.ACRYL, 30.0, 80.0, 56.0],
+	"pole": [StrokePath.ROLLER, StrokePath.ACRYL, 64.0, 160.0, 112.0], "bucket": [StrokePath.SPLAT, StrokePath.ACRYL, 70.0, 256.0, 180.0],
+	"palm": [StrokePath.PALM, StrokePath.ACRYL, 46.0, 46.0, 46.0],
 }
 
-var tr_: Dictionary
+var canvas := WallCanvas.new()
+var view := WallView.new()
+var ui := WallUI.new()
 var net := WallNet.new()
-var surf: Array[TileSurface] = []
-var front := 0
-var fade := 0.0
-var fading := false
-var fade_quiet := false       # во время замены никто не рисовал, слои можно сравнить
-var compare_ok := false       # прошлый слой ещё годится для кнопки «Сравнить»
-var blink := 0.0
-
-var pending: Array[Dictionary] = []   # порции, которых ещё нет в плитке сервера
-var incoming: Dictionary = {}
-var stroke: StrokePath
-var stroke_id := 0
-var chunk_no := 0
-var chunk_t := 0.0
-var hold_t := 0.0
-var points := PackedInt32Array()
-var fresh := PackedFloat32Array()
-var fresh_shown := 0                   # сколько чисел из fresh уже на экране
-var last_pt := Vector2i.ZERO
-var last_us := 0
+var card := StencilCard.new()
+var hand_mark := MeshInstance3D.new()
 
 var tool_i := 0
-var color := Color("d8232f")
-var radius := 16.0
+var sizes := {}
+var nozzle := 0                # 0 широкая, 1 тонкая
+var oil := 0
+var hand_right := 1
+var hand_child := 0
+var hand_angle := 0.0
+var mode := ""                 # "", hand, pipette
+var last_tool_mode := ""
 
+# рисование
+var stroke: PaintStroke
+var path: StrokePath
+var fresh := PackedFloat32Array()
+var last_pt := Vector2i.ZERO
+var last_us := 0
+var hold_t := 0.0
+var press_age := 0.0           # с начала касания, секунды; длинный кадр считаем за 50 мс
+var touch_ms := -10000
+var down_at := Vector2.ZERO
+var moved := 0.0
+var pointer := Vector2.ZERO    # где палец или мышь, точки экрана
+var drawing := false
+var bucket_wait := false
+var bucket_ready := 0.0
+var pole := Vector2.ZERO
+var pole_v := Vector2.ZERO
+var pole_t := 0.0
+var pole_stop := -1.0
+var drips: Array[Dictionary] = []
+
+# ввод
+var touches := {}
+var gesture := false
+var g_mid := Vector2.ZERO
+var g_dist := 0.0
+var g_ang := 0.0
+var fling := Vector2.ZERO
+var mouse_pan := false
+var mouse_down := false
+var space := false
+var picking := false
+var hover := false
+
+# замеры
 var frames := PackedFloat32Array()
-var last_diff := -1.0
-var last_worst := 0.0
-var last_fps := 0.0
-var version := 0
-var test_t := -1.0
-var test_stroke := -1
-var test_wait := false                # тест кончился, ждём плитку со всеми его мазками
-
-var wall := ColorRect.new()
-var mat := ShaderMaterial.new()
-var tile_rect := Rect2()
-var panel := PanelContainer.new()
-var tools_box := GridContainer.new()
-var colors_box := GridContainer.new()
-var actions_box := HBoxContainer.new()
-var col := VBoxContainer.new()
-var slider := VSlider.new()
-var info := Label.new()
-var big := Label.new()
-var ring := Control.new()
-var tool_btns: Array[Button] = []
-var color_btns: Array[Button] = []
+var slow_t := 0.0
+var cpu_ms := 0.0              # сколько занял этот скрипт в прошлом кадре
+var map_t := 0.0
+var autotest: Node
+var no_scale := false          # ?noscale: для снимков на сервере без видеокарты
 
 func _ready() -> void:
 	StrokePath.cfg = JSON.parse_string(FileAccess.get_file_as_string("res://shared/brush_config.json"))
-	tr_ = TXT["ru" if OS.get_locale_language() in ["ru", "uk", "be", "kk"] else "en"]
 	Input.use_accumulated_input = false
-	for i in 2:
-		var s := TileSurface.new()
-		add_child(s)
-		surf.append(s)
-	mat.shader = preload("res://shaders/wall.gdshader")
-	mat.set_shader_parameter("concrete", preload("res://assets/concrete.png"))
-	mat.set_shader_parameter("aero_gloss", float(StrokePath.cfg.aero_gloss))
-	_bind_layers()
-	wall.material = mat
-	wall.gui_input.connect(_on_wall_input)
-	add_child(wall)
-	_build_ui()
-	net.welcomed.connect(_on_welcome)
-	net.acked.connect(_on_ack)
-	net.tile_ready.connect(func(v, c, m): incoming = {"v": v, "c": c, "m": m})
-	net.rejected.connect(func(r): big.text = r)
-	net.state_changed.connect(func(_o): _show_info())
+	Input.emulate_mouse_from_touch = true
+	for k in TOOLS:
+		sizes[k] = TOOLS[k][4]
+	var phone := OS.has_feature("web_android") or OS.has_feature("web_ios")
+	if phone:
+		canvas.max_live = 90
+		canvas.max_cached = 110
 	add_child(net)
+	add_child(canvas)
+	view.canvas = canvas
+	add_child(view)
+	add_child(card)
+	hand_mark.mesh = QuadMesh.new()
+	var hm := ShaderMaterial.new()
+	hm.shader = preload("res://shaders/hand.gdshader")
+	hm.set_shader_parameter("stamps", preload("res://shared/stamps.png"))
+	hm.render_priority = 3
+	hand_mark.material_override = hm
+	hand_mark.visible = false
+	add_child(hand_mark)
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	layer.add_child(ui)
+	ui.touch = DisplayServer.is_touchscreen_available()
+	ui.map_tiles = _map_tiles
+	ui.tool_picked.connect(_select_tool)
+	ui.color_picked.connect(func(_c): _set_mode(""))
+	ui.size_changed.connect(_on_size)
+	ui.option_picked.connect(_on_option)
+	ui.stencil_picked.connect(_on_stencil)
+	ui.action.connect(_on_action)
+	ui.go_to.connect(func(u): view.look_at_x(Vector2(u.x * WallView.WALL.x, (1.0 - u.y) * WallView.WALL.y)))
+	canvas.start(net.base + "/base")
 	get_viewport().size_changed.connect(_layout)
+	get_viewport().msaa_3d = Viewport.MSAA_DISABLED if phone else Viewport.MSAA_4X
 	_layout()
 	_select_tool(0)
-	_select_color(2)
-	if "--autotest" in OS.get_cmdline_user_args() or (OS.has_feature("web") and str(JavaScriptBridge.eval("location.search", true)).contains("autotest")):
-		get_tree().create_timer(3.0).timeout.connect(_start_test)
+	canvas.warm_up()
+	net.report({"t": "device", "stage": 1, "gpu": RenderingServer.get_video_adapter_name(), "px": [view.screen.x, view.screen.y], "scale": view.dpr,
+		"touch": ui.touch, "os2": "android" if OS.has_feature("web_android") else ("ios" if OS.has_feature("web_ios") else "pc")})
+	var query := str(JavaScriptBridge.eval("location.search", true)) if OS.has_feature("web") else " ".join(OS.get_cmdline_user_args())
+	no_scale = query.contains("noscale")
+	if query.contains("autotest"):
+		autotest = load("res://scripts/autotest.gd").new()
+		autotest.main = self
+		add_child(autotest)
 
-func _bind_layers() -> void:
-	for i in 2:
-		var s := surf[(front + i) & 1]
-		mat.set_shader_parameter("color_" + "ab"[i], s.views[0].get_texture())
-		mat.set_shader_parameter("mat_" + "ab"[i], s.views[1].get_texture())
-	mat.set_shader_parameter("fade", 0.0)
+func _layout() -> void:
+	var dpr := 1.0
+	if OS.has_feature("web"):
+		dpr = maxf(float(JavaScriptBridge.eval("window.devicePixelRatio || 1", true)), 0.5)
+		get_window().content_scale_factor = dpr
+	var s := get_viewport().get_visible_rect().size
+	ui.layout(s)
+	view.layout(s, ui.free, dpr)
 
-# ---------- рисование ----------
+# ---------- выбор ----------
 
-func _to_tile(p: Vector2) -> Vector2i:
-	return Vector2i(((p - tile_rect.position) / tile_rect.size.x * 256.0 * 8.0).round())
+func tool_key() -> String:
+	var k: String = WallUI.TOOLS[tool_i]
+	return "thin" if k == "spray" and nozzle == 1 else k
 
-func _on_wall_input(e: InputEvent) -> void:
-	if test_t >= 0.0:
+func radius() -> float:
+	if tool_key() == "palm":
+		return 30.0 if hand_child else 46.0
+	return sizes[tool_key()]
+
+func _select_tool(i: int) -> void:
+	_end()
+	tool_i = i
+	_set_mode("")
+	var c: Array = TOOLS[tool_key()]
+	ui.select_tool(i, c[3] > c[2], inverse_lerp(sqrt(c[2]), sqrt(c[3]), sqrt(sizes[tool_key()])) if c[3] > c[2] else 0.0)
+	_refresh_options()
+
+func _on_size(v: float) -> void:
+	var c: Array = TOOLS[tool_key()]
+	sizes[tool_key()] = roundf(pow(lerpf(sqrt(c[2]), sqrt(c[3]), v), 2.0) * 8.0) / 8.0
+
+func _refresh_options() -> void:
+	var o := []
+	if card.id and not card.fixed:
+		o = [["pin", [["pin", 0]], 0], ["off", [["off", 0]], -1]]
+	else:
+		match WallUI.TOOLS[tool_i]:
+			"spray":
+				o.append(["nozzle", [["wide", 0], ["thin", 1]], nozzle])
+			"brush":
+				o.append(["oil", [["acryl", 0], ["oil", 1]], oil])
+			"palm":
+				o.append(["side", [["left", 0], ["right", 1]], hand_right])
+				o.append(["child", [["adult", 0], ["child", 1]], hand_child])
+		if card.id:
+			o.append(["move", [["move", 0]], -1])
+			o.append(["off", [["off", 0]], -1])
+	ui.set_options(o)
+
+func _on_option(name_: String, v: int) -> void:
+	match name_:
+		"nozzle":
+			nozzle = v
+			_select_tool(tool_i)
+		"oil": oil = v
+		"side": hand_right = v
+		"child": hand_child = v
+		"pin":
+			card.fixed = true
+			card.place()
+			ui.hint(ui.t.sten3)
+			if WallUI.TOOLS[tool_i] == "palm":
+				_select_tool(0)
+		"move":
+			_end()
+			card.fixed = false
+			card.place()
+		"off":
+			_end()
+			card.remove()
+	ui.mark("stencil", card.id > 0)
+	_refresh_options()
+
+func _on_stencil(i: int) -> void:
+	_end()
+	_set_mode("")
+	var span := minf(ui.free.size.x, ui.free.size.y) / view.ppm * WallView.PXM
+	card.put(i, view.to_wall(ui.free.get_center()), clampf(span * 0.5, 120.0, 900.0))
+	ui.mark("stencil", true)
+	ui.hint(ui.t.sten1 if ui.touch else ui.t.sten2, 4.0)
+	_refresh_options()
+
+func _set_mode(m: String) -> void:
+	mode = m
+	ui.mark("hand", m == "hand")
+	ui.mark("pipette", m == "pipette")
+
+func _on_action(a: String) -> void:
+	match a:
+		"stencil":
+			ui.toggle_stencils()
+		"hand", "pipette":
+			_end()
+			_set_mode("" if mode == a else a)
+			if mode != "":
+				ui.hint(ui.t.hand if a == "hand" else ui.t.pip)
+		"undo":
+			undo()
+		"eye":
+			_end()
+			ui.set_hidden(not ui.hidden_ui)
+			if not ui.hidden_ui:
+				_select_tool(tool_i)
+			_layout()
+
+func undo() -> void:
+	_end()
+	drips.clear()
+	if not canvas.undo():
+		ui.hint(ui.t.undo0, 1.5)
+
+# ---------- ввод ----------
+
+func _unhandled_input(e: InputEvent) -> void:
+	if autotest and autotest.running:
 		return
-	if e is InputEventMouseButton:
-		if e.button_index == MOUSE_BUTTON_LEFT:
-			if e.pressed:
-				_begin(_to_tile(e.position))
-			else:
-				if stroke and _to_tile(e.position) != last_pt:
-					_add_point(_to_tile(e.position))
-				_end()
-		elif e.pressed and e.button_index == MOUSE_BUTTON_WHEEL_UP:
-			slider.value += 1.0
-		elif e.pressed and e.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			slider.value -= 1.0
+	if e is InputEventScreenTouch:
+		if e.pressed:
+			_touch_down(e.index, e.position)
+		else:
+			_touch_up(e.index, e.position)
+	elif e is InputEventScreenDrag:
+		_touch_move(e.index, e.position, e.velocity)
+	elif e is InputEventMouse and (e.device == InputEvent.DEVICE_ID_EMULATION or not touches.is_empty() or Time.get_ticks_msec() - touch_ms < 800):
+		return   # браузер дублирует касания событиями мыши
+	elif e is InputEventMouseButton:
+		_mouse_button(e)
 	elif e is InputEventMouseMotion:
-		ring.position = e.position
-		# Мыши на 1000 Гц прореживаем: чаще 250 точек в секунду не нужно, на сервере предел 400
-		if stroke and Time.get_ticks_usec() - last_us >= 4000:
-			var p := _to_tile(e.position)
-			if p != last_pt:
-				last_us = Time.get_ticks_usec()
-				_add_point(p)
+		_mouse_move(e)
+	elif e is InputEventKey:
+		_key(e)
 
-func _begin(p: Vector2i) -> void:
-	test_wait = false
+func _touch_down(i: int, p: Vector2) -> void:
+	if ui.close_popups():
+		return
+	touches[i] = p
+	hover = false
+	view.vel = Vector2.ZERO
+	if touches.size() == 1:
+		gesture = false
+		press_age = 0.0
+		moved = 0.0
+		_press(p)
+	elif touches.size() == 2:
+		var age := press_age * 1000.0
+		var palm: bool = WallUI.TOOLS[tool_i] == "palm"
+		if drawing and not (age < GESTURE_MS or (age < 450 and moved < 10.0 and not palm)):
+			if palm:
+				_gesture_start()
+			return
+		_cancel()
+		gesture = true
+		_gesture_start()
+
+func _two() -> Array:
+	var v := touches.values()
+	return [v[0], v[1]]
+
+func _gesture_start() -> void:
+	var v := _two()
+	g_mid = (v[0] + v[1]) * 0.5
+	g_dist = maxf(v[0].distance_to(v[1]), 1.0)
+	g_ang = (v[1] - v[0]).angle()
+	fling = Vector2.ZERO
+
+func _touch_move(i: int, p: Vector2, vel: Vector2) -> void:
+	if not touches.has(i):
+		return
+	var old: Vector2 = touches[i]
+	touches[i] = p
+	if gesture:
+		if touches.size() < 2:
+			return
+		var v := _two()
+		var mid: Vector2 = (v[0] + v[1]) * 0.5
+		var d := maxf(v[0].distance_to(v[1]), 1.0)
+		var a: float = (v[1] - v[0]).angle()
+		if card.id and not card.fixed:
+			card.pos += (mid - g_mid) / view.ppm * WallView.PXM
+			card.side *= d / g_dist
+			card.angle += wrapf(a - g_ang, -PI, PI)
+			card.place()
+			# мелкие повороты копятся, а угол картона квантован: берём опору заново только вместе с ним
+		else:
+			view.pan(mid - g_mid)
+			view.zoom_at(mid, d / g_dist)
+			fling = fling.lerp(vel, 0.35)
+		g_mid = mid
+		g_dist = d
+		g_ang = a
+	elif touches.size() == 2 and drawing and WallUI.TOOLS[tool_i] == "palm":
+		var v := _two()
+		var a: float = (v[1] - v[0]).angle()
+		hand_angle += wrapf(a - g_ang, -PI, PI)
+		g_ang = a
+		_drag(v[0], v[0])
+	elif i == touches.keys()[0]:
+		moved += p.distance_to(old)
+		_drag(p, old)
+		if mode == "hand":
+			fling = fling.lerp(vel, 0.35)
+
+func _touch_up(i: int, p: Vector2) -> void:
+	touch_ms = Time.get_ticks_msec()
+	if not touches.has(i):
+		return
+	var first: bool = touches.keys()[0] == i
+	touches.erase(i)
+	if gesture:
+		if touches.size() == 1 and fling.length() > 60.0 and not (card.id and not card.fixed):
+			view.vel = fling.limit_length(4000.0)
+		if touches.is_empty():
+			gesture = false
+		return
+	if first:
+		_release(p)
+		if mode == "hand" and fling.length() > 60.0:
+			view.vel = fling.limit_length(4000.0)
+		fling = Vector2.ZERO
+
+func _mouse_button(e: InputEventMouseButton) -> void:
+	pointer = e.position
+	match e.button_index:
+		MOUSE_BUTTON_LEFT:
+			if e.pressed:
+				if ui.close_popups():
+					return
+				if space:
+					mouse_pan = true
+				elif e.alt_pressed:
+					picking = true
+					_pick(e.position)
+				else:
+					mouse_down = true
+					press_age = 1.0   # у мыши второго пальца нет, ждать незачем
+					_press(e.position)
+			else:
+				if picking:
+					_pick(e.position)
+					picking = false
+				elif mouse_down:
+					_release(e.position)
+				mouse_pan = false
+				mouse_down = false
+		MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT:
+			mouse_pan = e.pressed
+		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
+			if e.pressed:
+				_wheel(1.0 if e.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0, e)
+
+func _wheel(k: float, e: InputEventMouseButton) -> void:
+	k *= clampf(e.factor, 0.2, 2.0) if e.factor > 0.0 else 1.0
+	if card.id and not card.fixed:
+		if e.shift_pressed:
+			card.angle += k * TAU / 64.0
+		else:
+			card.side *= pow(1.1, k)
+		card.place()
+	elif drawing and WallUI.TOOLS[tool_i] == "palm":
+		hand_angle += k * TAU / 32.0
+	elif e.shift_pressed:
+		ui.set_size_value(ui.size_value() + k * 0.05)
+	else:
+		view.zoom_at(e.position, pow(1.18, k))
+
+func _mouse_move(e: InputEventMouseMotion) -> void:
+	var old := pointer
+	pointer = e.position
+	hover = true
+	if mouse_pan:
+		view.pan(e.relative)
+	elif picking:
+		_pick(e.position)
+	elif mouse_down:
+		_drag(e.position, old)
+
+func _key(e: InputEventKey) -> void:
+	if e.keycode == KEY_SPACE:
+		space = e.pressed
+		return
+	if not e.pressed:
+		return
+	if e.keycode == KEY_Z and e.is_command_or_control_pressed():
+		undo()
+	elif e.keycode >= KEY_1 and e.keycode <= KEY_8 and not e.echo:
+		_select_tool(e.keycode - KEY_1)
+	elif e.physical_keycode == KEY_BRACKETLEFT:
+		ui.set_size_value(ui.size_value() - 0.05)
+	elif e.physical_keycode == KEY_BRACKETRIGHT:
+		ui.set_size_value(ui.size_value() + 0.05)
+	elif e.physical_keycode == KEY_T:
+		ui.toggle_stencils()
+	elif e.physical_keycode == KEY_H:
+		_on_action("hand")
+	elif e.keycode == KEY_ESCAPE:
+		if not ui.close_popups() and ui.hidden_ui:
+			_on_action("eye")
+	elif e.keycode == KEY_ENTER and card.id and not card.fixed:
+		_on_option("pin", 0)
+
+# ---------- палец или кнопка: нажали, ведут, отпустили ----------
+
+func _press(p: Vector2) -> void:
+	pointer = p
+	down_at = p
+	if mode == "hand" or (card.id and not card.fixed):
+		return
+	if mode == "pipette":
+		_pick(p)
+		return
+	var k: String = WallUI.TOOLS[tool_i]
+	if k != "pole" and k != "palm" and radius() * 2.0 / WallView.PXM * view.ppm < MIN_LINE:
+		ui.hint(ui.t.closer if k != "bucket" else ui.t.closer2)
+		return
+	if k == "palm" and card.id:
+		ui.hint(ui.t.nopalm)
+		return
+	if k == "bucket":
+		if bucket_ready > 0.0:
+			ui.hint(ui.t.wait, 1.2)
+			return
+		bucket_wait = true
+	drawing = true
+	if k != "palm" and k != "bucket":
+		_begin(p)
+
+func _drag(p: Vector2, old: Vector2) -> void:
+	pointer = p
+	if mode == "hand":
+		view.pan(p - old)
+	elif mode == "pipette":
+		_pick(p)
+	elif card.id and not card.fixed:
+		card.pos += (p - old) / view.ppm * WallView.PXM
+		card.place()
+	elif drawing and stroke and WallUI.TOOLS[tool_i] != "pole":
+		# Мыши на 1000 Гц прореживаем
+		if Time.get_ticks_usec() - last_us >= 4000:
+			_add(_eighth(p))
+
+func _release(p: Vector2) -> void:
+	pointer = p
+	if mode == "pipette":
+		_pick(p)
+		_set_mode("")
+		return
+	if not drawing:
+		return
+	match WallUI.TOOLS[tool_i]:
+		"bucket":
+			if bucket_wait:
+				_splash()
+			drawing = false
+		"palm":
+			_print_palm()
+			drawing = false
+		"pole":
+			pole_stop = 0.3
+		_:
+			if stroke and _eighth(p) != last_pt:
+				_add(_eighth(p))
+			_end()
+
+func _eighth(p: Vector2) -> Vector2i:
+	return Vector2i((view.to_wall(p) * 8.0).round())
+
+func _pick(p: Vector2) -> void:
+	ui.color = canvas.pick(view.to_wall(p).clamp(Vector2.ZERO, WallView.WALL * WallView.PXM - Vector2.ONE), Color(0.67, 0.66, 0.64))
+	ui._color_changed_quiet()
+
+# ---------- мазок ----------
+
+func make_path(tool: int, paint: int, r: float) -> StrokePath:
+	var q := StrokePath.new()
+	q.tool = tool
+	q.paint = paint
+	q.r = roundf(r * 8.0) / 8.0
+	q.color = Color8(ui.color.r8, ui.color.g8, ui.color.b8)
+	q.rng_seed = randi() & 0x7fffffff
+	q.variant = q.rng_seed & 3
+	card.apply(q)
+	return q
+
+func _begin(p: Vector2) -> void:
 	if stroke:
 		_end()
-	big.text = ""
-	blink = 0.0
-	stroke = StrokePath.new()
-	stroke.tool = TOOLS[tool_i][0]
-	stroke.paint = TOOLS[tool_i][1]
-	stroke.color = color
-	stroke.r = roundf(radius * 8.0) / 8.0
-	stroke.rng_seed = randi() & 0x7fffffff
-	stroke_id = (stroke_id + 1) & 0xffff
-	chunk_no = 0
-	chunk_t = 0.0
+		drawing = true
+	var c: Array = TOOLS[tool_key()]
+	path = make_path(c[0], StrokePath.OIL if tool_key() == "brush" and oil else c[1], radius())
+	if path.tool == StrokePath.SPRAY:
+		path.variant = nozzle
+	stroke = canvas.begin(path)
 	frames.clear()
-	net.stroke_begin(stroke_id, stroke)
-	_add_point(p)
+	pole = view.to_wall(p)
+	pole_v = Vector2.ZERO
+	pole_t = 0.0
+	pole_stop = -1.0
+	_add(_eighth(p))
 
-func _add_point(p: Vector2i) -> void:
-	last_pt = p
+func _add(q: Vector2i) -> void:
+	last_pt = q
+	last_us = Time.get_ticks_usec()
 	hold_t = 0.0
-	points.append(p.x)
-	points.append(p.y)
-	stroke.point(p.x / 8.0, p.y / 8.0, fresh)
-	if points.size() >= 128:
-		_flush_chunk()
+	path.point(q.x / 8.0, q.y / 8.0, fresh)
 
-func _flush_chunk() -> void:
-	chunk_t = 0.0
-	if points.is_empty():
-		return
-	net.chunk(stroke_id, chunk_no, points)
-	points = PackedInt32Array()
-	_commit()
-
-## Новые отпечатки: на экран и в список ещё не подтверждённых
-func _commit() -> void:
-	pending.append({"s": stroke_id, "n": chunk_no, "seq": -1, "d": fresh, "shown": fresh_shown})
-	fresh = PackedFloat32Array()
-	fresh_shown = 0
-	chunk_no += 1
+func _show(s: PaintStroke, d: PackedFloat32Array) -> void:
+	var m := canvas.paint(s, d)
+	if m and s.path.sten:
+		card.paint(m)
 
 func _end() -> void:
+	drawing = false
+	bucket_wait = false
 	if not stroke:
 		return
-	_flush_chunk()
-	stroke.end(fresh)
-	net.stroke_end(stroke_id, chunk_no)
-	_commit()
+	path.end(fresh)
+	_show(stroke, fresh)
+	fresh = PackedFloat32Array()
+	canvas.finish(stroke)
 	stroke = null
+	pole_stop = -1.0
 	_report_frames()
 
-func _on_ack(s: int, n: int, seq: int) -> void:
-	for p in pending:
-		if p.s == s and p.n == n:
-			p.seq = seq
-			return
+func _cancel() -> void:
+	drawing = false
+	bucket_wait = false
+	if stroke:
+		stroke = null
+		fresh = PackedFloat32Array()
+		canvas.cancel()
 
-func _on_welcome() -> void:
-	# Новое подключение — новая чистая плитка на сервере
-	pending.clear()
-	incoming = {}
-	fresh = PackedFloat32Array()
-	fresh_shown = 0
-	points = PackedInt32Array()
-	stroke = null
-	test_t = -1.0
-	test_wait = false
-	fading = false
-	compare_ok = false
-	version = 0
-	for s in surf:
-		s.clear()
-	mat.set_shader_parameter("fade", 0.0)
-	net.report({"t": "device", "gpu": RenderingServer.get_video_adapter_name(), "os": OS.get_name(), "px": [size.x, size.y],
-		"scale": get_window().content_scale_factor, "touch": DisplayServer.is_touchscreen_available(),
-		"os2": "android" if OS.has_feature("web_android") else ("ios" if OS.has_feature("web_ios") else "pc")})
+func _one(q: StrokePath, at: Vector2, same := false) -> void:
+	var s := canvas.begin(q, same)
+	var d := PackedFloat32Array()
+	var e := Vector2i((at * 8.0).round())
+	q.point(e.x / 8.0, e.y / 8.0, d)
+	_show(s, d)
+	canvas.finish(s)
+
+func _print_palm() -> void:
+	var q := make_path(StrokePath.PALM, StrokePath.ACRYL, radius())
+	q.angle = int(roundf(fposmod(hand_angle, TAU) / TAU * 1024.0)) & 1023
+	q.mirror = hand_right == 0   # у правой ладони на стене большой палец слева, так и нарисованы отпечатки
+	_one(q, view.to_wall(pointer))
+
+func _splash() -> void:
+	bucket_wait = false
+	bucket_ready = BUCKET_PAUSE
+	var at := view.to_wall(pointer)
+	var r := radius()
+	_one(make_path(StrokePath.SPLAT, StrokePath.ACRYL, r), at)
+	# Потёки: обычные мазки, их считает автор
+	for i in randi_range(4, 7):
+		var q := make_path(StrokePath.MARKER, StrokePath.ACRYL, randf_range(2.2, 5.5) * clampf(r / 150.0, 0.6, 1.3))
+		var x := at.x + randf_range(-0.5, 0.5) * r
+		var y := at.y + r * randf_range(0.15, 0.4)
+		drips.append({"p": q, "s": canvas.begin(q, true), "x": x, "y": y, "y0": y, "len": r * randf_range(0.35, 1.7), "t": -randf_range(0.0, 0.6), "dur": randf_range(1.4, 3.2), "w": randf() * TAU})
+
+func _run_drips(dt: float) -> void:
+	for d in drips.duplicate():
+		d.t += dt
+		if d.t < 0.0:
+			continue
+		var k := minf(d.t / d.dur, 1.0)
+		var y: float = d.y0 + d.len * (1.0 - pow(1.0 - k, 2.2))
+		var out := PackedFloat32Array()
+		if y - d.y > 1.0 or k >= 1.0:
+			d.y = y
+			d.p.point(roundf((d.x + sin(y * 0.05 + d.w) * 0.8) * 8.0) / 8.0, roundf(y * 8.0) / 8.0, out)
+		if k >= 1.0:
+			d.p.end(out)
+		_show(d.s, out)
+		if k >= 1.0:
+			canvas.finish(d.s)
+			drips.erase(d)
+
+## Валик на палке: тяжёлый, отстаёт от руки и покачивается
+func _run_pole(dt: float) -> void:
+	pole_t += dt
+	var goal := view.to_wall(pointer)
+	var n := maxi(ceili(dt / 0.008), 1)
+	for i in n:
+		var h := dt / n
+		pole_v += ((goal - pole) * 70.0 - pole_v * 11.0) * h
+		pole += pole_v * h
+	var sway := Vector2(sin(pole_t * 5.3), cos(pole_t * 4.1)) * minf(pole_v.length() * 0.012, 7.0)
+	var q := Vector2i(((pole + sway) * 8.0).round())
+	if q.distance_to(last_pt) > 8.0:
+		_add(q)
+	if pole_stop >= 0.0:
+		pole_stop -= dt
+		if pole_stop < 0.0 or pole_v.length() < 20.0:
+			_end()
+
+# ---------- кадр ----------
 
 func _process(dt: float) -> void:
-	if test_t >= 0.0:
-		_run_test(dt)
+	var t0 := Time.get_ticks_usec()
+	card.begin_frame()
+	bucket_ready = maxf(bucket_ready - dt, 0.0)
+	press_age += minf(dt, 0.05)
+	if bucket_wait and press_age * 1000.0 >= GESTURE_MS:
+		_splash()
 	if stroke:
 		frames.append(dt)
-		chunk_t += dt
+		if WallUI.TOOLS[tool_i] == "pole":
+			_run_pole(minf(dt, 0.1))
+	if stroke and path.tool == StrokePath.SPRAY:
 		hold_t += dt
-		if hold_t >= HOLD_SEC and stroke.tool == 0:
-			_add_point(last_pt)
-		if chunk_t >= CHUNK_SEC:
-			_flush_chunk()
-	# Порция уходит раз в 50 мс, но на экране отпечатки нужны в этом же кадре
-	var now: Array[PackedFloat32Array] = []
-	for p in pending:
-		if p.shown < p.d.size():
-			now.append(p.d.slice(p.shown))
-			p.shown = p.d.size()
-	if fresh.size() > fresh_shown:
-		now.append(fresh.slice(fresh_shown))
-		fresh_shown = fresh.size()
-	if fading and not now.is_empty():
-		fade_quiet = false
-	if not now.is_empty():
-		compare_ok = false
-	for d in now:
-		surf[front].add_dabs(d)
-		if fading:
-			surf[1 - front].add_dabs(d)
-	# Во время теста замену откладываем: в конце сравним слои сразу за всё рисование
-	if not fading and blink <= 0.0 and test_t < 0.0 and not incoming.is_empty() and not (test_wait and incoming.v < test_seq()):
-		_swap_begin(now.is_empty() and stroke == null)
-	elif fading:
-		fade = minf(fade + dt / FADE_SEC, 1.0)
-		mat.set_shader_parameter("fade", fade)
-		if fade >= 1.0:
-			_swap_end()
-	if blink > 0.0:
-		_run_blink(dt)
-	for s in surf:
-		s.flush()
+		if hold_t >= HOLD_SEC:
+			_add(last_pt)
+	if stroke and not fresh.is_empty():
+		_show(stroke, fresh)
+		fresh = PackedFloat32Array()
+	_run_drips(dt)
+	canvas.update()
+	view.update(dt)
+	_show_pointer()
+	map_t += dt
+	var r := view.visible_px()
+	var w := WallView.WALL * WallView.PXM
+	var mr := Rect2(r.position / w, r.size / w)
+	if mr != ui.map_view:
+		ui.refresh_map(mr)
+	if map_t > 0.5:
+		map_t = 0.0
+		ui.refresh_map_paint()
+		if canvas.failed > 0 and not canvas.started():
+			ui.hint(ui.t.net)
+	_watch_speed(dt)
+	cpu_ms = (Time.get_ticks_usec() - t0) / 1000.0
 
-# ---------- замена плитки ----------
+func _show_pointer() -> void:
+	var k: String = WallUI.TOOLS[tool_i]
+	var idle := mode == "" and not (card.id and not card.fixed) and not space and not mouse_pan
+	var palm := k == "palm" and idle and (drawing or hover) and not card.id
+	hand_mark.visible = palm and not ui.hidden_ui
+	if palm:
+		var r := radius() * 2.0 / WallView.PXM
+		var p := view.to_wall(pointer) / WallView.PXM
+		var b := Basis(Vector3.BACK, -hand_angle).scaled_local(Vector3(r if hand_right else -r, r, 1.0))
+		hand_mark.transform = Transform3D(b, Vector3(p.x, WallView.WALL.y - p.y, 0.006))
+		hand_mark.material_override.set_shader_parameter("tint", Vector3(ui.color.r, ui.color.g, ui.color.b))
+	ui.show_ring(pointer, radius() * (0.6 if k == "bucket" else 1.0) / WallView.PXM * view.ppm, hover and idle and k != "palm" and not ui.hidden_ui)
 
-func _swap_begin(quiet: bool) -> void:
-	test_wait = false
-	version = incoming.v
-	var keep: Array[Dictionary] = []
-	for p in pending:
-		if p.seq < 0 or p.seq > version:
-			keep.append(p)
-	pending = keep
-	var back := surf[1 - front]
-	back.reset(ImageTexture.create_from_image(incoming.c), ImageTexture.create_from_image(incoming.m))
-	for p in pending:
-		back.add_dabs(p.d)
-	if fresh.size() > 0:
-		back.add_dabs(fresh)
-	incoming = {}
-	fading = true
-	fade_quiet = quiet
-	fade = 0.0
-
-func _swap_end() -> void:
-	fading = false
-	front = 1 - front
-	_bind_layers()
-	compare_ok = fade_quiet
-	if fade_quiet and stroke == null:
-		_measure()
-
-## Насколько слой браузера отличался от слоя сервера: это и есть скачок, который видит глаз
-func _measure() -> void:
-	await get_tree().create_timer(0.4).timeout
-	if stroke or not compare_ok or fading:
-		return
-	var a := surf[1 - front]
-	var b := surf[front]
-	var res := {"t": "diff", "v": version}
-	for i in 2:
-		var x := a.views[i].get_texture().get_image()
-		var y := b.views[i].get_texture().get_image()
-		if x == null or y == null:
-			return
-		x.convert(Image.FORMAT_RGBA8)
-		y.convert(Image.FORMAT_RGBA8)
-		var p := x.get_data()
-		var q := y.get_data()
-		var total := 0
-		var worst := 0
-		var big_n := 0
-		var n := 0
-		for o in range(0, p.size(), 12):
-			var m := maxi(maxi(absi(p[o] - q[o]), absi(p[o + 1] - q[o + 1])), maxi(absi(p[o + 2] - q[o + 2]), absi(p[o + 3] - q[o + 3])))
-			total += m
-			worst = maxi(worst, m)
-			big_n += int(m > 8)
-			n += 1
-		res[["color", "material"][i]] = {"mean": snappedf(float(total) / n, 0.001), "max": worst, "over8": snappedf(100.0 * big_n / n, 0.01)}
-	last_diff = res.color.mean / 255.0 * 100.0
-	res["decode_ms"] = snappedf(net.decode_ms, 0.1)
-	net.report(res)
-	_show_info()
-
-func _compare() -> void:
-	if not compare_ok or stroke or fading:
-		big.text = tr_.nocmp
-		get_tree().create_timer(2.0).timeout.connect(func(): big.text = "")
-		return
-	blink = 4.8
-
-func _run_blink(dt: float) -> void:
-	blink -= dt
-	var old := int(blink / 0.8) % 2 == 1
-	mat.set_shader_parameter("fade", 1.0 if old else 0.0)
-	big.text = tr_.phone if old else tr_.server
-	if blink <= 0.0:
-		mat.set_shader_parameter("fade", 0.0)
-		big.text = ""
+func _map_tiles() -> Array:
+	var out := []
+	for x in WallCanvas.NX[4]:
+		var t: WallCanvas.Tile = canvas.tiles.get(WallCanvas.key(4, x, 0))
+		if t and t.surf and t.surf.ready_to_show:
+			out.append([t.surf.tex(0), Rect2(x * 0.4, 0.0, 0.4, 1.6)])
+	return out
 
 # ---------- замеры ----------
 
 func _report_frames() -> void:
-	if frames.size() < 10:
+	if frames.size() < 15:
 		return
 	var f := frames.duplicate()
 	f.sort()
 	var total := 0.0
-	for x in f:
-		total += x
-	last_fps = f.size() / total
-	last_worst = f[f.size() - 1] * 1000.0
 	var slow := 0
 	for x in f:
+		total += x
 		slow += int(x > 0.034)
-	net.report({"t": "frames", "n": f.size(), "fps": snappedf(last_fps, 0.1), "p95": snappedf(f[int(f.size() * 0.95)] * 1000.0, 0.1),
-		"max": snappedf(last_worst, 0.1), "slow": slow, "tool": tool_i, "r": radius, "auto": test_t >= 0.0})
-	_show_info()
+	net.report({"t": "frames", "stage": 1, "n": f.size(), "fps": snappedf(f.size() / total, 0.1), "p95": snappedf(f[int(f.size() * 0.95)] * 1000.0, 0.1),
+		"max": snappedf(f[-1] * 1000.0, 0.1), "slow": slow, "tool": tool_key(), "r": radius(), "ppm": roundi(view.ppm), "lod": view.lod,
+		"live": canvas.live_count(), "scale": get_viewport().scaling_3d_scale, "auto": autotest != null})
 
-func _show_info() -> void:
-	if not net.online:
-		info.text = tr_.off
+## Слабый телефон: чуть уменьшаем разрешение сцены, пока не станет плавно
+func _watch_speed(dt: float) -> void:
+	if not canvas.settled() or dt > 0.25:
 		return
-	var s := PackedStringArray()
-	if last_fps > 0.0:
-		s.append("%d %s, %s %d %s" % [roundi(last_fps), tr_.fps, tr_.worst, roundi(last_worst), tr_.ms])
-	if last_diff >= 0.0:
-		s.append("%s %.2f %%" % [tr_.diff, last_diff])
-	info.text = "\n".join(s)
-
-## Последний номер, который сервер дал нашим порциям; пока подтверждены не все, ждём
-func test_seq() -> int:
-	var m := 0
-	for p in pending:
-		if p.seq < 0:
-			return 1 << 40
-		m = maxi(m, p.seq)
-	return m
-
-## 9 одинаковых для всех мазков, по 1.6 с: крупно и мелко каждым инструментом
-func _start_test() -> void:
-	if test_t >= 0.0 or stroke:
-		return
-	net.clear()
-	_clear_local()
-	test_t = 0.0
-	test_stroke = -1
-
-func _run_test(dt: float) -> void:
-	test_t += dt
-	var i := int(test_t / 1.8)
-	var t := fmod(test_t, 1.8) / 1.6
-	if i != test_stroke:
-		if stroke:
-			_end()
-		if i >= 9:
-			test_t = -1.0
-			test_wait = true
-			return
-		test_stroke = i
-		_select_tool([1, 0, 2, 0, 1, 2, 0, 2, 1][i])
-		_select_color([4, 7, 8, 10, 2, 1, 0, 5, 3][i])
-		slider.value = [46, 40, 24, 14, 12, 6, 5, 34, 20][i]
-	if t >= 1.0:
-		if stroke:
-			_end()
-		return
-	var y := 28.0 + i * 25.0
-	var p := Vector2(20.0 + 216.0 * t, y + sin(t * TAU * (1.0 + i % 3)) * 22.0)
-	var q := Vector2i((p * 8.0).round())
-	if stroke:
-		_add_point(q)
-	else:
-		_begin(q)
-
-func _clear_local() -> void:
-	test_wait = false
-	pending.clear()
-	fresh = PackedFloat32Array()
-	fresh_shown = 0
-	points = PackedInt32Array()
-	incoming = {}
-	fading = false
-	compare_ok = false
-	last_diff = -1.0
-	mat.set_shader_parameter("fade", 0.0)
-	for s in surf:
-		s.clear()
-
-# ---------- интерфейс (черновой) ----------
-
-func _box(c: Color, border := Color.TRANSPARENT, rad := 10) -> StyleBoxFlat:
-	var s := StyleBoxFlat.new()
-	s.bg_color = c
-	s.set_corner_radius_all(rad)
-	s.set_border_width_all(3 if border.a > 0.0 else 0)
-	s.border_color = border
-	s.content_margin_left = 12
-	s.content_margin_right = 12
-	return s
-
-func _button(text: String, cb: Callable) -> Button:
-	var b := Button.new()
-	b.text = text
-	b.custom_minimum_size = Vector2(48, 48)
-	b.focus_mode = Control.FOCUS_NONE
-	b.add_theme_font_size_override("font_size", 15)
-	b.add_theme_stylebox_override("normal", _box(Color("5a4330")))
-	b.add_theme_stylebox_override("hover", _box(Color("6a5039")))
-	b.add_theme_stylebox_override("pressed", _box(Color("463324")))
-	b.pressed.connect(cb)
-	return b
-
-func _build_ui() -> void:
-	panel.add_theme_stylebox_override("panel", _box(Color("3a2a1e"), Color.TRANSPARENT, 0))
-	add_child(panel)
-	var m := MarginContainer.new()
-	for side in ["top", "bottom"]:
-		m.add_theme_constant_override("margin_" + side, 10)
-	panel.add_child(m)
-	col.add_theme_constant_override("separation", 10)
-	col.alignment = BoxContainer.ALIGNMENT_CENTER
-	m.add_child(col)
-	for i in 3:
-		var b := _button(tr_[["spray", "acryl", "oil"][i]], _select_tool.bind(i))
-		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		tools_box.add_child(b)
-		tool_btns.append(b)
-	for i in COLORS.size():
-		var b := _button("", _select_color.bind(i))
-		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		colors_box.add_child(b)
-		color_btns.append(b)
-	for a in [["clear", func(): net.clear(); _clear_local()], ["cmp", _compare], ["test", _start_test]]:
-		var b := _button(tr_[a[0]], a[1])
-		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		actions_box.add_child(b)
-	info.add_theme_font_size_override("font_size", 13)
-	info.add_theme_color_override("font_color", Color("e9dcc8"))
-	info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	info.clip_text = true
-	info.custom_minimum_size.y = 40
-	for c in [tools_box, colors_box, actions_box, info]:
-		col.add_child(c)
-	for g in [tools_box, colors_box]:
-		g.add_theme_constant_override("h_separation", 6)
-		g.add_theme_constant_override("v_separation", 6)
-	actions_box.add_theme_constant_override("separation", 6)
-
-	slider.min_value = 4
-	slider.max_value = 64
-	slider.step = 1
-	slider.value = radius
-	slider.focus_mode = Control.FOCUS_NONE
-	var track := _box(Color("00000059"), Color.TRANSPARENT, 5)
-	track.content_margin_left = 5
-	track.content_margin_right = 5
-	slider.add_theme_stylebox_override("slider", track)
-	var fill := _box(Color("ffffffb0"), Color.TRANSPARENT, 5)
-	slider.add_theme_stylebox_override("grabber_area", fill)
-	slider.add_theme_stylebox_override("grabber_area_highlight", fill)
-	var knob := _knob()
-	for k in ["grabber", "grabber_highlight", "grabber_disabled"]:
-		slider.add_theme_icon_override(k, knob)
-	slider.value_changed.connect(func(v): radius = v; ring.queue_redraw())
-	add_child(slider)
-
-	ring.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	ring.draw.connect(func():
-		var k := radius * tile_rect.size.x / 256.0
-		ring.draw_arc(Vector2.ZERO, k, 0, TAU, 64, Color(0, 0, 0, 0.45), 3.0, true)
-		ring.draw_arc(Vector2.ZERO, k, 0, TAU, 64, Color(1, 1, 1, 0.8), 1.5, true))
-	add_child(ring)
-	big.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	big.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	big.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	big.add_theme_font_size_override("font_size", 20)
-	big.add_theme_constant_override("outline_size", 8)
-	big.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.75))
-	add_child(big)
-
-func _knob() -> Texture2D:
-	var im := Image.create_empty(36, 36, false, Image.FORMAT_RGBA8)
-	for y in 36:
-		for x in 36:
-			var d := Vector2(x - 17.5, y - 17.5).length()
-			var c := Color("fff6e6") if d < 13.5 else Color("3a2a1e")
-			c.a = clampf(17.5 - d, 0.0, 1.0)
-			im.set_pixel(x, y, c)
-	return ImageTexture.create_from_image(im)
-
-func _select_tool(i: int) -> void:
-	tool_i = i
-	for k in tool_btns.size():
-		tool_btns[k].add_theme_stylebox_override("normal", _box(Color("8a6239") if k == i else Color("5a4330"), Color("ffd21f") if k == i else Color.TRANSPARENT))
-
-func _select_color(i: int) -> void:
-	color = Color(COLORS[i])
-	for k in color_btns.size():
-		var on := k == i
-		for st in ["normal", "hover", "pressed"]:
-			color_btns[k].add_theme_stylebox_override(st, _box(Color(COLORS[k]), Color("ffd21f") if on else Color("00000060"), 24 if on else 10))
-
-func _layout() -> void:
-	if OS.has_feature("web"):
-		var dpr = JavaScriptBridge.eval("window.devicePixelRatio || 1", true)
-		get_window().content_scale_factor = maxf(float(dpr), 0.5)
-	var s := get_viewport_rect().size
-	var tall := s.y > s.x
-	var side := 52.0
-	var low := not tall and s.y < 520.0   # телефон боком
-	tools_box.columns = 3 if tall or low else 1
-	colors_box.columns = 6 if tall or low else 4
-	col.add_theme_constant_override("separation", 6 if low else 10)
-	panel.reset_size()
-	var area: Rect2
-	if tall:
-		var h := panel.get_combined_minimum_size().y
-		panel.position = Vector2(0, s.y - h)
-		panel.size = Vector2(s.x, h)
-		area = Rect2(0, 0, s.x - side, s.y - h)
-	else:
-		var w := maxf(panel.get_combined_minimum_size().x, 270.0)
-		panel.position = Vector2(s.x - w, 0)
-		panel.size = Vector2(w, s.y)
-		area = Rect2(side, 0, s.x - w - side, s.y)
-	var k := minf(area.size.x, area.size.y) - 24.0
-	wall.size = Vector2(s.x, area.size.y) if tall else Vector2(s.x - panel.size.x, s.y)
-	tile_rect = Rect2(area.position + (area.size - Vector2(k, k)) * 0.5, Vector2(k, k))
-	var sh := minf(k, 360.0)
-	slider.size = Vector2(40, sh)
-	slider.position = Vector2(s.x - side + 4 if tall else 8.0, tile_rect.get_center().y - sh * 0.5)
-	big.position = Vector2(tile_rect.position.x, tile_rect.position.y + 10)
-	big.size = Vector2(k, 60)
-	ring.position = tile_rect.get_center()
-	mat.set_shader_parameter("tile_rect", Vector4(tile_rect.position.x, tile_rect.position.y, k, 0))
-	mat.set_shader_parameter("area", wall.size)
-	ring.queue_redraw()
-	_show_info()
+	slow_t = maxf(slow_t + (dt if dt > 0.027 else -dt * 0.7), 0.0)
+	var vp := get_viewport()
+	if slow_t > 1.5 and vp.scaling_3d_scale > 0.72 and not no_scale:
+		slow_t = 0.0
+		vp.scaling_3d_scale -= 0.15
+		view.refresh()
+		net.report({"t": "scale", "to": vp.scaling_3d_scale})

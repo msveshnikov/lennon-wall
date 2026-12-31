@@ -82,15 +82,16 @@ func look_at_x(m: Vector2) -> void:
 	vel = Vector2.ZERO
 	_clamp()
 
-## Край стены можно подвести к середине свободного места, если стена больше экрана; иначе она стоит по центру
+## Если стена больше экрана, её край можно подвести к середине свободного места; если меньше, она видна целиком
 func _clamp() -> void:
 	var off := (screen * 0.5 - inset.get_center()) * Vector2(1, -1) / ppm
 	var half := inset.size * 0.5 / ppm
 	var c := center - off
 	for i in 2:
 		var lim := maxf(half[i] - 0.35 * half[i], 0.0)
-		if WALL[i] < half[i] * 2.0 * 0.92:
-			c[i] = clampf(c[i], WALL[i] * 0.5 - (0.12 if i == 0 else 0.25) * half[i], WALL[i] * 0.5 + (0.12 if i == 0 else 0.25) * half[i])
+		if WALL[i] < half[i] * 2.0:
+			var slack := half[i] - WALL[i] * 0.5   # стена целиком остаётся на экране
+			c[i] = clampf(c[i], WALL[i] * 0.5 - slack, WALL[i] * 0.5 + slack)
 		else:
 			c[i] = clampf(c[i], minf(lim, WALL[i] * 0.5), maxf(WALL[i] - lim, WALL[i] * 0.5))
 	center = c + off

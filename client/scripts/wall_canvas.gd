@@ -61,6 +61,7 @@ func _ready() -> void:
 	for i in 12:
 		var h := HTTPRequest.new()
 		h.timeout = 20.0
+		h.accept_gzip = false
 		h.request_completed.connect(_on_http.bind(i))
 		add_child(h)
 		_http.append(h)
@@ -72,6 +73,7 @@ static func key(lod: int, x: int, y: int) -> int:
 func start(url: String) -> void:
 	base_url = url
 	var h := HTTPRequest.new()
+	h.accept_gzip = false   # в вебе распаковывает сам браузер, вторая распаковка ломает ответ
 	add_child(h)
 	h.request(url + "/manifest.json")
 	var r: Array = await h.request_completed
@@ -306,6 +308,22 @@ func _rebuild(t: Tile) -> void:
 
 # ---------- рисование ----------
 
+## Заранее собрать шейдеры, чтобы первый мазок не дёрнулся
+func warm_up() -> void:
+	var t := Tile.new()
+	var s := _acquire(t)
+	s.reset(blank, blank)
+	s.down(blank, blank, Vector2i.ZERO)
+	var p := StrokePath.new()
+	var d := PackedFloat32Array()
+	p.point(100, 100, d)
+	var rects: Array[Rect2] = []
+	s.dabs(PaintStroke.new(p).build(d, rects).mesh())
+	s.flush()
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_release(s)
+
 func begin(path: StrokePath, same_action := false) -> PaintStroke:
 	if not same_action:
 		_action += 1
@@ -355,19 +373,19 @@ func _changed(t: Tile, r: Rect2i) -> void:
 	if r.has_area():
 		t.chg = t.chg.merge(r) if t.chg.has_area() else r
 
-## Отменить последнее действие
+## Отменить последнее действие. Если оно ещё рисуется (потёки), вызывающий прекращает его сам
 func undo() -> bool:
-	if actions.is_empty() or not _cur.is_empty():
+	if actions.is_empty():
 		return false
-	_drop(actions.pop_back()[1])
+	var list: Array = actions.pop_back()[1]
+	for s in list:
+		_cur.erase(s)
+	_drop(list)
 	return true
 
 ## Второй палец коснулся сразу: это был жест, а не мазок
 func cancel() -> void:
-	if actions.is_empty():
-		return
-	_cur.clear()
-	_drop(actions.pop_back()[1])
+	undo()
 
 func _drop(list: Array) -> void:
 	var hit := {}

@@ -1,13 +1,18 @@
 #!/bin/bash
-# Сборка и выкладка: клиент в /var/www/maxims/wall, сервер в ~/wall-server (служба wall-server)
+# Сборка и выкладка клиента с начальным рисунком в /var/www/maxims/wall.
+# Сервер (служба wall-server, ~/wall-server) на этапе 1 принимает только замеры и остаётся версии этапа 0. Обновить его: tools/deploy.sh server
 set -euo pipefail
 cd "$(dirname "$0")/.."
-(cd renderer && ~/.cargo/bin/cargo build --release --target wasm32-unknown-unknown)
-mkdir -p build/web ~/wall-server/shared /var/www/maxims/wall
-godot --headless --path client --import >/dev/null 2>&1 || true
-godot --headless --path client --export-release Web ../build/web/index.html 2>&1 | grep -E "ERROR" && exit 1
-cp -r server/{server,worker,renderer}.js server/package.json server/node_modules ~/wall-server/
-cp renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm ~/wall-server/
-cp client/shared/{stamps.png,brush_config.json} ~/wall-server/shared/
-cp build/web/index.* /var/www/maxims/wall/
-sudo systemctl restart wall-server
+W=/var/www/maxims/wall; mkdir -p $W/base
+tools/build_web.sh
+[ -f build/base/manifest.json ]
+rsync -a --delete --exclude manifest.json build/base/ $W/base/ && cp build/base/manifest.json $W/base/
+cp build/web/index.* $W/
+if [ "${1:-}" = server ]; then
+  (cd renderer && ~/.cargo/bin/cargo build --release --target wasm32-unknown-unknown)
+  mkdir -p ~/wall-server/shared
+  cp -r server/{server,worker,renderer}.js server/package.json server/node_modules ~/wall-server/
+  cp renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm ~/wall-server/
+  cp client/shared/{stamps.png,brush_config.json} ~/wall-server/shared/
+  sudo systemctl restart wall-server
+fi
