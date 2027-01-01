@@ -128,6 +128,7 @@ struct State {
     canvases: Vec<Option<Canvas>>,
     out: Vec<u8>,
     buf: Vec<u8>,
+    mist: Mist,
 }
 
 static mut STATE: Option<State> = None;
@@ -142,6 +143,7 @@ fn st() -> &'static mut State {
             canvases: Vec::new(),
             out: Vec::new(),
             buf: vec![0; 65536],
+            mist: Mist { key: (-1.0, 0.0), hi: [0.0; MIST + 2], lo: [0.0; MIST + 2] },
         })
     }
 }
@@ -216,6 +218,19 @@ fn patch(atlas: &[u8], x0: i32, y0: i32, n: i32, px: f32, py: f32, wrap: bool) -
 }
 
 /// Как смешивание видеокарты: premultiplied over, округление до 8 бит после каждого отпечатка
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn blend(dst: &mut [u8], src: [f32; 4]) {
+    use core::arch::wasm32::*;
+    let old = u32::from_le_bytes([dst[0], dst[1], dst[2], dst[3]]);
+    let d = f32x4_convert_u32x4(u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(u32x4(old, 0, 0, 0))));
+    let c = f32x4(src[0], src[1], src[2], src[3]);
+    let v = f32x4_add(f32x4_mul(f32x4_pmin(c, f32x4_splat(1.0)), f32x4_splat(255.0)), f32x4_mul(d, f32x4_splat(1.0 - src[3])));
+    let q = u32x4_trunc_sat_f32x4(f32x4_add(v, f32x4_splat(0.5)));
+    let w = i16x8_narrow_i32x4(q, q);
+    dst.copy_from_slice(&i32x4_extract_lane::<0>(u8x16_narrow_i16x8(w, w)).to_le_bytes());
+}
+#[cfg(not(target_arch = "wasm32"))]
 fn blend(dst: &mut [u8], src: [f32; 4]) {
     let k = 1.0 - src[3];
     for i in 0..4 {
@@ -243,7 +258,65 @@ fn extent(cfg: &Cfg, s: &Stroke, d: &Dab) -> (f32, f32) {
     }
 }
 
-fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &Stroke, d: &Dab) {
+const MIST: usize = 256;
+/// Туман баллончика: между каким и каким числом порций попадёт в точку. Номер строки: доля квадрата расстояния до края, с запасом на округление.
+/// Если оба числа с учётом случая дают одну и ту же целую порцию, точный расчёт не нужен, итог тот же до байта
+struct Mist {
+    key: (f32, f32),
+    hi: [f32; MIST + 2],
+    lo: [f32; MIST + 2],
+}
+impl Mist {
+    fn set(&mut self, cfg: &Cfg, amount: f32, fall: f32) {
+        if self.key == (amount, fall) {
+            return;
+        }
+        self.key = (amount, fall);
+        let e = cfg.spray_extent;
+        let f = |i: usize| {
+            let q = (i as f32 / MIST as f32).min(1.0).sqrt() * e;
+            amount * (-fall * q * q).exp() * (1.0 - smoothstep(e * 0.7, e, q)) / cfg.spray_quant
+        };
+        for i in 0..MIST + 2 {
+            self.hi[i] = f(i) * 1.001 + 0.001;
+            self.lo[i] = (f(i + 1) * 0.999 - 0.001).max(0.0);
+        }
+    }
+}
+
+/// Баллончик: первая точка строки от i, в которую может попасть краска; проверяет по четыре. Отсеивает только заведомо пустые
+#[cfg(target_arch = "wasm32")]
+#[inline(always)]
+fn skip(mut i: i32, end: i32, ox0: i32, gy: u32, cx: f32, oy: f32, ring: f32, most: &[f32; MIST + 2], rnd: u32) -> i32 {
+    use core::arch::wasm32::*;
+    let row = u32x4_splat(gy.wrapping_mul(668265263).wrapping_add(rnd.wrapping_mul(2246822519)));
+    while i + 4 <= end {
+        let ox = (ox0 + i) as f32 + 0.5 - cx;
+        // ближе всего к центру один из краёв четвёрки, а если центр внутри неё, то он сам
+        let near = if ox > 0.0 { ox } else if ox + 3.0 < 0.0 { ox + 3.0 } else { 0.0 };
+        let m = most[((near * near + oy * oy) * ring * 0.999) .min(MIST as f32) as usize];
+        // попасть может, если старшие 16 бит случайного числа не меньше порога
+        let need = ((1.0 - m) * 65536.0 - 2.0).max(0.0) as u32;
+        let g = (ox0 + i) as u32;
+        let x = u32x4(g, g.wrapping_add(1), g.wrapping_add(2), g.wrapping_add(3));
+        let mut h = u32x4_add(u32x4_mul(x, u32x4_splat(374761393)), row);
+        h = v128_xor(h, u32x4_shr(h, 13));
+        h = u32x4_mul(h, u32x4_splat(1274126177));
+        h = v128_xor(h, u32x4_shr(h, 16));
+        let hit = u32x4_bitmask(u32x4_ge(u32x4_shr(h, 16), u32x4_splat(need)));
+        if hit != 0 {
+            return i + hit.trailing_zeros() as i32;
+        }
+        i += 4;
+    }
+    i
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn skip(i: i32, _: i32, _: i32, _: u32, _: f32, _: f32, _: f32, _: &[f32; MIST + 2], _: u32) -> i32 {
+    i
+}
+
+fn draw_dab(cfg: &Cfg, atlas: &[u8], mist: &mut Mist, tile: &mut Tile, ox0: i32, oy0: i32, s: &Stroke, d: &Dab) {
     let r = d.r8 as f32 / 8.0;
     let ext = extent(cfg, s, d);
     let t = TILE as f32;
@@ -266,22 +339,56 @@ fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &St
     let q1 = 1.0 - d.amount;
     let th = 1.1 * q1 * q1;
 
-    // Баллончик: сколько порций самое большее попадёт в пиксель на таком удалении от центра (по квадрату расстояния).
-    // Почти всегда меньше одной, и тогда решает случай: пустые пиксели отсеиваем до дорогого расчёта, на результат это не влияет
-    let mut most = [0.0f32; 65];
-    let ring = 64.0 / (r * r * cfg.spray_extent * cfg.spray_extent);
+    let ring = MIST as f32 / (r * r * cfg.spray_extent * cfg.spray_extent);
     let far = r * r * cfg.spray_extent * cfg.spray_extent * 1.0001;
     if s.tool == 0 {
-        for (i, m) in most.iter_mut().enumerate() {
-            let q2 = i as f32 / 64.0 * cfg.spray_extent * cfg.spray_extent;
-            *m = d.amount * (-fall * q2).exp() / cfg.spray_quant * 1.001 + 0.001;
-        }
+        mist.set(cfg, d.amount, fall);
     }
+    // Без трафарета плотность зависит только от числа порций: почти все точки обходятся таблицей
+    let plain = s.sten.is_none();
     let round = s.tool == 2 || s.tool == 3;
     let rim = (r + 1.0) * (r + 1.0) * 1.0001;
 
+    // Полоса кисти и валика: вдоль движения не дальше long, поперёк не дальше r. Дальше неё краски нет
+    let long = match s.tool {
+        1 => (r * cfg.half_len as f32 + cfg.half_add as f32) * (1.0 + cfg.lag),
+        4 => r * cfg.roller_half_len as f32 + cfg.roller_half_add as f32,
+        _ => 0.0,
+    };
+    let wide = match s.tool {
+        0 => far,
+        2 | 3 => rim,
+        _ => 0.0,
+    };
+
     for j in y0..y1 {
-        for i in x0..x1 {
+        // Какие столбцы вообще могут задеть отпечаток: дальше точные проверки, здесь только с запасом в точку
+        let oy = (oy0 + j) as f32 + 0.5 - d.y;
+        let (mut a0, mut a1) = (-1e9f32, 1e9f32);
+        if s.tool == 1 || s.tool == 4 {
+            for (k, c, lim) in [(d.dx, oy * d.dy, long), (-d.dy, oy * d.dx, r)] {
+                if k.abs() > 1e-3 {
+                    let (p, q) = ((-lim - c) / k, (lim - c) / k);
+                    a0 = a0.max(p.min(q));
+                    a1 = a1.min(p.max(q));
+                }
+            }
+        } else if wide > 0.0 {
+            a1 = (wide - oy * oy).max(0.0).sqrt();
+            a0 = -a1;
+        }
+        let at = lx - 0.5;
+        let xa = (at + a0 - 1.5).floor().clamp(x0 as f32, x1 as f32) as i32;
+        let xb = (at + a1 + 2.5).ceil().clamp(x0 as f32, x1 as f32) as i32;
+        let mut i = xa - 1;
+        loop {
+            i += 1;
+            if s.tool == 0 && !has_drops {
+                i = skip(i, xb, ox0, (oy0 + j) as u32, d.x, oy, ring, &mist.hi, d.rnd);
+            }
+            if i >= xb {
+                break;
+            }
             let (gx, gy) = (ox0 + i, oy0 + j);
             let ox = gx as f32 + 0.5 - d.x;
             let oy = gy as f32 + 0.5 - d.y;
@@ -292,7 +399,30 @@ fn draw_dab(cfg: &Cfg, atlas: &[u8], tile: &mut Tile, ox0: i32, oy0: i32, s: &St
                     continue;
                 }
                 hs = hash(gx as u32, gy as u32, d.rnd);
-                if !has_drops && most[(q2 * ring * 0.9999) as usize] + (hs >> 16) as f32 / 65536.0 < 1.0 {
+                let n = (hs >> 16) as f32 / 65536.0;
+                let x = q2 * ring;
+                let up = (mist.hi[(x * 0.9999) as usize] + n) as u32;
+                if !has_drops && up == 0 {
+                    continue;
+                }
+                if plain && up == (mist.lo[(x * 1.0001 + 0.01) as usize] + n) as u32 {
+                    let drop = if has_drops {
+                        let k = 0.5 / (r * cfg.spray_extent);
+                        let (uu, vv) = ((ox * ca - oy * sa) * k + 0.5, (ox * sa + oy * ca) * k + 0.5);
+                        sample(atlas, 0, 256, 256, (d.rnd & 3) as i32, drop_lod, uu, vv, false) * cfg.spray_drop_alpha
+                    } else {
+                        0.0
+                    };
+                    let a = 1.0 - (1.0 - (up as f32 * cfg.spray_quant).min(1.0)) * (1.0 - drop);
+                    if a < cfg.min_alpha {
+                        continue;
+                    }
+                    let k = (j as usize * TILE + i as usize) * 4;
+                    blend(&mut tile.color[k..k + 4], [rgb0[0] * a, rgb0[1] * a, rgb0[2] * a, a]);
+                    let p = &cfg.paints[s.paint];
+                    if (hs & 65535) as f32 / 65536.0 < p.cover {
+                        blend(&mut tile.mat[k..k + 4], [p.height * a, p.gloss * a, 0.0, a]);
+                    }
                     continue;
                 }
             } else if round && ox * ox + oy * oy > rim {
@@ -591,7 +721,7 @@ fn put(s: &mut State, id: usize, sid: u32) {
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let t = &mut cv.tiles[(y * cv.nx + x) as usize];
-                draw_dab(&s.cfg, &s.atlas, t, (cv.tx + x) * TILE as i32, (cv.ty + y) * TILE as i32, &o.stroke, d);
+                draw_dab(&s.cfg, &s.atlas, &mut s.mist, t, (cv.tx + x) * TILE as i32, (cv.ty + y) * TILE as i32, &o.stroke, d);
             }
         }
     }
@@ -812,6 +942,30 @@ pub extern "C" fn tile_pack(id: u32, x: i32, y: i32) -> u64 {
     h
 }
 
+/// Две строки RGBA в одну вдвое короче: среднее четырёх с округлением. По две точки за раз, это самое частое действие сервера
+#[cfg(target_arch = "wasm32")]
+fn halve(r0: &[u8], r1: &[u8], out: &mut [u8]) {
+    use core::arch::wasm32::*;
+    for ((a, b), o) in r0.chunks_exact(16).zip(r1.chunks_exact(16)).zip(out.chunks_exact_mut(8)) {
+        unsafe {
+            let (a, b) = (v128_load(a.as_ptr() as *const v128), v128_load(b.as_ptr() as *const v128));
+            let lo = u16x8_add(u16x8_extend_low_u8x16(a), u16x8_extend_low_u8x16(b));
+            let hi = u16x8_add(u16x8_extend_high_u8x16(a), u16x8_extend_high_u8x16(b));
+            let sum = u16x8_add(i64x2_shuffle::<0, 2>(lo, hi), i64x2_shuffle::<1, 3>(lo, hi));
+            let q = u16x8_shr(u16x8_add(sum, u16x8_splat(2)), 2);
+            v128_store64_lane::<0>(u8x16_narrow_i16x8(q, q), o.as_mut_ptr() as *mut u64);
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+fn halve(r0: &[u8], r1: &[u8], out: &mut [u8]) {
+    for ((a, b), o) in r0.chunks_exact(8).zip(r1.chunks_exact(8)).zip(out.chunks_exact_mut(4)) {
+        for k in 0..4 {
+            o[k] = ((a[k] as u32 + a[k + 4] as u32 + b[k] as u32 + b[k + 4] as u32 + 2) >> 2) as u8;
+        }
+    }
+}
+
 /// Плитка (x, y) участка src уменьшается вдвое в свою четверть плитки участка dst. Так же считает client/shaders/down.gdshader
 #[no_mangle]
 pub extern "C" fn tile_down(src: u32, x: i32, y: i32, dst: u32) {
@@ -825,14 +979,10 @@ pub extern "C" fn tile_down(src: u32, x: i32, y: i32, dst: u32) {
         let (ox, oy) = ((x & 1) as usize * half, (y & 1) as usize * half);
         for (from, to) in [(&t.color, &mut q.color), (&t.mat, &mut q.mat)] {
             for yy in 0..half {
-                for xx in 0..half {
-                    let p = (yy * 2 * TILE + xx * 2) * 4;
-                    let o = ((oy + yy) * TILE + ox + xx) * 4;
-                    for k in 0..4 {
-                        let sum = from[p + k] as u32 + from[p + 4 + k] as u32 + from[p + TILE * 4 + k] as u32 + from[p + TILE * 4 + 4 + k] as u32;
-                        to[o + k] = ((sum + 2) >> 2) as u8;
-                    }
-                }
+                let p = yy * 2 * TILE * 4;
+                let (r0, r1) = from[p..p + TILE * 8].split_at(TILE * 4);
+                let o = ((oy + yy) * TILE + ox) * 4;
+                halve(r0, r1, &mut to[o..o + half * 4]);
             }
         }
     }

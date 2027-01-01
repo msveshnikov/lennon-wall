@@ -8,6 +8,7 @@ const path = require('path');
 const { createRenderer } = require('./renderer.js');
 const { tileId, params, unpackPts } = require('./store.js');
 const { T, W, H } = require('./geometry.js');
+const { byDay } = require('./visits.js');
 
 const at = (...c) => c.map((p) => path.join(__dirname, p)).find((p) => fs.existsSync(p));
 const R = createRenderer(at('shared', '../client/shared'), at('wall_renderer.wasm', '../renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm'));
@@ -83,6 +84,7 @@ const DO = {
   },
   authors: () => q.authors.all().map((a) => { const b = q.lastSeen.get(a.user); return { ...a, x: b ? (b.x0 + b.x1) / 2 : null, y: b ? (b.y0 + b.y1) / 2 : null }; }),
   actions: () => q.actions.all(),
+  days: () => byDay(db),
 };
 parentPort.on('message', (m) => {
   let r = null, e = null;

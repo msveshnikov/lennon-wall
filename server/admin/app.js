@@ -203,6 +203,7 @@ async function tab(name, content) {
   if (name === 'pick') return who ? showPick() : undefined;
   const list = await api('/' + name);
   if (mine !== ticket) return;
+  if (name === 'days') { $('panel').replaceChildren(...people(list)); return; }
   $('panel').replaceChildren(...(list.length ? list.map(CARD[name]) : [h('p', { class: 'empty' }, { reports: 'Жалоб нет', authors: 'Никто ещё не рисовал', actions: 'Действий ещё не было' }[name])]));
 }
 const NAME = { hide: 'Скрыт мазок', period: 'Скрыто за период', ban: 'Скрыто всё и бан', unban: 'Снят бан', reject: 'Жалоба отклонена' };
@@ -222,6 +223,32 @@ const CARD = {
     h('p', {}, when(a.time) + (a.strokes ? `, ${strokes(a.strokes)}` : '') + (a.kind === 'period' ? (a.t0 ? `, с ${when(a.t0)} до ${when(a.t1)}` : ', за всё время') : '')),
     h('div', { class: 'keys' }, a.undone ? h('p', {}, `Отменено ${when(a.undone)}`) : h('button', { onclick: () => safe(() => act({ kind: 'undo', action: a.id }, (r) => (r.strokes ? `Вернулось: ${strokes(r.strokes)}` : 'Отменено'))) }, 'Отменить'))),
 };
+// ---------- люди по дням ----------
+const share = (n, of) => (of ? `${Math.round(n / of * 100)}%` : '–');
+const spent = (ms) => (ms < 60e3 ? `${Math.round(ms / 1e3)} с` : `${Math.round(ms / 60e3)} мин`);
+const date = (d) => new Date(d * 864e5).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+let allDays = false;
+function people({ today, since, list }) {
+  const show = allDays ? list : list.slice(0, 14), sum = (l, k) => l.reduce((n, d) => n + d[k], 0);
+  const full = (d) => d.day >= since; // раньше сервер знал только тех, кто рисовал
+  const nextOf = list.filter((d) => full(d) && d.day < today - 1), weekOf = list.filter((d) => full(d) && d.day < today - 13); // срок вернуться прошёл
+  const back = (l, k) => (sum(l, 'fresh') ? `${share(sum(l, k), sum(l, 'fresh'))} (${sum(l, k)} из ${sum(l, 'fresh')})` : 'ещё рано считать');
+  // Пока день возврата не кончился, число может вырасти: показываем с плюсом
+  const ret = (d, k, from, to) => (!full(d) || !d.fresh || d.day + from > today ? '–' : `${d[k]} · ${share(d[k], d.fresh)}${d.day + to >= today ? '+' : ''}`);
+  const name = (d) => (d.day === today ? 'Сегодня' : d.day === today - 1 ? 'Вчера' : date(d.day));
+  const table = (title, head, row) => h('section', { class: 'card' }, h('h3', {}, title), h('table', {},
+    h('thead', {}, h('tr', {}, ['День', ...head].map((t) => h('th', { scope: 'col' }, t)))),
+    h('tbody', {}, show.map((d) => h('tr', {}, h('th', { scope: 'row' }, name(d)), row(d).map((v) => h('td', {}, String(v))))))));
+  return [
+    h('section', { class: 'card' }, h('h2', {}, 'Возвращаются ли сами'),
+      h('dl', {}, h('dt', {}, 'На следующий день'), h('dd', {}, back(nextOf, 'next')), h('dt', {}, 'Через неделю'), h('dd', {}, back(weekOf, 'week'))),
+      h('p', {}, `Доля от тех, кто пришёл впервые. Считаю с ${date(since)}, человека узнаю по браузеру: другой телефон или чистка браузера для меня новый человек.`)),
+    table('Кто приходит', ['Пришли', 'Рисовали', 'В среднем'], (d) => [full(d) ? d.came : '–', full(d) && d.came ? `${d.painted} · ${share(d.painted, d.came)}` : d.painted, d.painted ? spent(d.paint / d.painted) : '–']),
+    table('Кто вернулся', ['Новые', 'Назавтра', 'Через неделю'], (d) => [full(d) ? d.fresh : '–', ret(d, 'next', 1, 1), ret(d, 'week', 7, 13)]),
+    table('Сколько всего', ['Вместе', 'Мазки', 'Жалобы', 'Откаты'], (d) => [d.peak || '–', d.strokes, d.reports, d.rolls]),
+    !allDays && list.length > show.length && h('button', { onclick: () => { allDays = true; $('panel').replaceChildren(...people({ today, since, list })); } }, `Показать все дни (${list.length})`),
+  ].filter(Boolean);
+}
 let pile = [], span = 'hour';
 async function pick(user, stroke, list, keep) {
   who = await api('/author?id=' + user); chosen = stroke;

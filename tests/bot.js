@@ -4,9 +4,9 @@ const WebSocket = require('../server/node_modules/ws');
 const { T, NX, NY } = require('../server/geometry.js');
 
 class Bot {
-  constructor(port, token = Buffer.alloc(16)) {
+  constructor(port, token = Buffer.alloc(16), headers = {}) {
     this.token = token; this.tiles = new Map(); this.strokes = new Map(); this.acks = 0; this.sent = 0; this.ids = new Map(); this.seq = 0; this.local = 0; this.closed = ''; this.undone = []; this.kept = []; this.around = 0; this.lag = []; this.flags = []; this.mute = 0;
-    this.ws = new WebSocket(`ws://127.0.0.1:${port}/wall/ws`);
+    this.ws = new WebSocket(`ws://127.0.0.1:${port}/wall/ws`, { headers });
     this.ready = new Promise((ok) => { this.ok = ok; });
     this.ws.on('open', () => this.ws.send(Buffer.concat([Buffer.from([1, 2]), this.token])));
     this.ws.on('message', (b) => this.on(b));

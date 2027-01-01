@@ -129,6 +129,7 @@ module.exports = function createAdmin({ store, data, desk, roll, setBan, log, st
       case '/under': return json(res, 200, await ask('under', { x: arg('x') * 8, y: arg('y') * 8 }));
       case '/author': { const a = await ask('author', { id: arg('id') }); return json(res, a ? 200 : 404, a || { error: 'Нет такого автора' }); }
       case '/authors': return json(res, 200, await ask('authors'));
+      case '/days': return json(res, 200, await ask('days'));
       case '/actions': return json(res, 200, await ask('actions'));
       default: return json(res, 404, { error: 'нет' });
     }

@@ -6,7 +6,7 @@
   const NX = [40, 20, 10, 5, 3, 2, 1], NY = [10, 5, 3, 2, 1, 1, 1], PXM = 512, OFF = [];
   NX.reduce((o, nx, l) => { OFF[l] = o; return o + nx * NY[l]; }, 0);
   const packs = document.currentScript.dataset, phone = matchMedia('(pointer: coarse)').matches;
-  const CAP = phone ? 60e6 : 160e6, IDLE = 3; // сколько держать в памяти сжатыми; сколько файлов качать в фоне сразу
+  const CAP = phone ? 60e6 : 160e6, IDLE = 3, AGAIN = 1.5e6; // сколько держать в памяти сжатыми; сколько файлов качать в фоне сразу; сколько за круг тратить на плитки, которые уже есть, но старые
   const $ = (id) => document.getElementById(id);
 
   // ---------- язык ----------
@@ -128,7 +128,14 @@
       }
       const far = ([l, x, y]) => (l === 0 ? 1000 : 0) + Math.hypot((x + 0.5) * (1 << l) - look[0], (y + 0.5) * (1 << l) - look[1]);
       list.sort((a, b) => far(a) - far(b));
-      while (list.length && kept < CAP) await soon(list.splice(0, IDLE));
+      // Когда рисует толпа, плитки стареют быстрее, чем их качаешь: новое место важнее, а на обновление своих есть предел
+      let spent = 0;
+      const old = ([l, x, y]) => store.get(`${l}/${x}_${y}`);
+      while (list.length && kept < CAP) {
+        const some = [];
+        while (list.length && some.length < IDLE) { const q = list.shift(), s = old(q); if (s && spent > AGAIN) continue; if (s) spent += s.size; some.push(q); }
+        await soon(some);
+      }
     }
   }
   api.stat = () => ({ kept, tiles: store.size, busy: crew.map((c) => c.busy) });

@@ -13,9 +13,10 @@ exports.replay = function replay(dir, tiles) {
   let chunks = 0; for (const c of db.db.prepare('SELECT * FROM chunks ORDER BY seq').all()) { if (!ids.has(c.stroke)) continue; chunks++; if (c.pts) R.points(wall[0], unpackPts(c.pts), c.stroke); else R.end(wall[0], c.stroke); }
   for (let l = 0; l < LODS - 1; l++) for (let y = 0; y < NY[l]; y++) for (let x = 0; x < NX[l]; x++) R.down(wall[l], x, y, wall[l + 1]);
   const enc = [], names = []; let differ = 0, compared = 0, forgotten = 0;
-  for (const [k, t] of tiles) { if (!t.v) continue; const [l, x, y] = k.split(/[/_]/).map(Number); R.pack(wall[l], x, y); const f = `${dir}/check_${l}_${x}_${y}`, nm = Buffer.from(f), h = Buffer.alloc(4); h.writeUInt32LE(nm.length); enc.push(h, nm, Buffer.from([l < 2 ? 100 : 190]), R.packed()); names.push([f, `${dir}/tiles/1/${l}/${x}_${y}_${t.v}`, k]); }
+  for (const [k, t] of tiles) { if (!t.v) continue; const [l, x, y] = k.split(/[/_]/).map(Number); R.pack(wall[l], x, y); const f = `${dir}/check_${l}_${x}_${y}`, px = R.packed(); // под нагрузкой сервер жмёт быстрым способом, годится любой из двух
+    for (const how of l < 2 ? [100, 201] : [190, 202]) { const nm = Buffer.from(`${f}_${how > 200}`), h = Buffer.alloc(4); h.writeUInt32LE(nm.length); enc.push(h, nm, Buffer.from([how]), px); } names.push([f, `${dir}/tiles/1/${l}/${x}_${y}_${t.v}`, k]); }
   spawnSync(path.join(__dirname, '../encoder/target/release/wall-encoder'), { input: Buffer.concat(enc), maxBuffer: 1e8 });
-  for (const [a, b, k] of names) for (const c of ['_c.webp', '_m.webp']) { compared++; if (!fs.readFileSync(a + c).equals(fs.readFileSync(b + c))) { differ++; console.log('    отличается', k, c); } fs.unlinkSync(a + c); }
+  for (const [a, b, k] of names) for (const c of ['_c.webp', '_m.webp']) { const two = ['_false', '_true'].map((v) => a + v + c), is = fs.readFileSync(b + c); compared++; if (!two.some((f) => fs.readFileSync(f).equals(is))) { differ++; console.log('    отличается', k, c); } two.forEach((f) => fs.unlinkSync(f)); }
   for (const r of db.db.prepare('SELECT DISTINCT tile FROM tile_chunks').all()) { // задетая плитка без новой версии обязана остаться начальным рисунком
     const { x, y } = tileXY(r.tile), i = y * NX[0] + x; if (tiles.get(`0/${x}_${y}`).v) continue;
     if (!Buffer.concat([R.raw(wall[0], 0, i), R.raw(wall[0], 1, i)]).equals(zero(dir, x, y) || Buffer.alloc(T * T * 8))) forgotten++;

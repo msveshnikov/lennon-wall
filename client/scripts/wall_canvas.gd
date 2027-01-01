@@ -11,9 +11,13 @@ const LODS := 7
 const NX: Array[int] = [40, 20, 10, 5, 3, 2, 1]
 const NY: Array[int] = [10, 5, 3, 2, 1, 1, 1]
 const UNDO_MAX := 20
+const LENT_MAX := 40
 const UNDO_MS := 60000
 const COARSE := 3                # уровни от этого и мельче держим в памяти всегда
 const QUIET_MS := 2500           # картинку места, где ещё рисуют у нас на глазах, не перекачиваем
+const REST_MS := 10000           # мелкие уровни не на экране обновляем не чаще
+const CALM_MS := 8000            # то, что мы и так видим верно, качаем, когда там перестали рисовать,
+const BUSY_MS := 30000           # а в людном месте, где плитки меняются без конца, не чаще этого
 const MANY_DABS := 2500          # но и бесконечно копить отпечатки не даём
 
 class Tile:
@@ -30,6 +34,7 @@ class Tile:
 	var want_v := 0              # что сейчас есть на сервере
 	var want_a := 0
 	var want_ms := -100000
+	var got_ms := -100000        # когда пришла последняя картинка
 	var lazy := false            # всё новое в ней мы уже видели и нарисовали сами
 	var req_v := 0               # что качаем
 	var req_a := 0
@@ -74,6 +79,7 @@ var _arrived: Array = []         # [плитка, что, байты]
 var _action := 0
 var _open := 0                   # сколько своих мазков идёт
 var _far := {}                   # чужие начатые мазки: номер -> мазок
+var _lent := {}                  # подробные плитки, которые качаем ради мелких, см. _borrow
 var _drawn := {}                 # номера порций, которые нарисованы здесь
 var decode_ms := 0.0             # для проверок: сколько всего ушло на приём картинок
 var _last_us := 0
@@ -217,7 +223,12 @@ func _needs(t: Tile) -> bool:
 		return true
 	if t.v == t.want_v:
 		return false
-	return not (t.surf and t.lazy and t.dabs < MANY_DABS and Time.get_ticks_msec() - t.want_ms < QUIET_MS)
+	var now := Time.get_ticks_msec()
+	if t.lod >= COARSE and not hurry and not visible_keys.has(t.k) and now - t.got_ms < REST_MS:   # под занавесом качаем всё: мини-карта тоже не должна отставать
+		return false
+	if not (t.surf and t.lazy and t.dabs < MANY_DABS):
+		return true
+	return now - t.want_ms >= (QUIET_MS if now - t.got_ms >= BUSY_MS else CALM_MS)
 
 ## Очередь: сначала основа живых плиток, потом мелкие уровни, потом то, что на экране
 func _line_up() -> void:
@@ -359,6 +370,7 @@ static func _texture(rgba: PackedByteArray) -> Texture2D:
 	return ImageTexture.create_from_image(Image.create_from_data(TileSurface.SIZE, TileSurface.SIZE, false, Image.FORMAT_RGBA8, rgba))
 
 func _arrive(t: Tile, c: Texture2D, m: Texture2D) -> void:
+	_lent.erase(t.k)
 	var first := not t.ready and t.surf   # мазки уже легли на пустую или размытую основу
 	t.busy = false
 	t.ready = true
@@ -367,6 +379,7 @@ func _arrive(t: Tile, c: Texture2D, m: Texture2D) -> void:
 	t.v = t.req_v
 	t.a = t.want_a if t.want_v == t.v else t.req_a
 	t.used = frame
+	t.got_ms = Time.get_ticks_msec()
 	loaded += 1
 	_settle(t, true)
 	if first:
@@ -498,6 +511,7 @@ func welcome(table: PackedByteArray) -> void:
 	_srv.clear()
 	_far.clear()
 	_drawn.clear()
+	_lent.clear()
 	_open = 0
 	var o := 0
 	for l in LODS:
@@ -514,6 +528,7 @@ func welcome(table: PackedByteArray) -> void:
 					t.want_v = v
 					t.want_a = a
 					t.lazy = false
+					t.got_ms = -100000
 					t.top = 0
 					if t.v == v:
 						t.a = a
@@ -656,8 +671,9 @@ func paint(s: PaintStroke, d: PackedFloat32Array) -> ArrayMesh:
 				hit[k] = hit[k].merge(r) if hit.has(k) else r
 	for k in hit:
 		var t := tile(0, k & 255, (k >> 8) & 255)
-		if p.seq and p.seq <= t.want_a:
-			continue   # эта порция уже есть в картинке сервера
+		if p.seq and p.seq <= t.want_a:   # эта порция уже есть в картинке сервера
+			_borrow(t, p.seq)
+			continue
 		_make_live(t)
 		t.used = frame
 		if not p.keys.has(k):
@@ -671,6 +687,28 @@ func paint(s: PaintStroke, d: PackedFloat32Array) -> ArrayMesh:
 		t.surf.dabs(mesh)
 		_changed(t, Rect2i(hit[k]).grow(2))
 	return mesh
+
+## Порция есть в подробной плитке, а мелкая, которая сейчас на экране, обновится позже: без этого мазок появился бы на глазах
+## через несколько секунд после входа. Берём подробную картинку и опускаем её на уровни выше, как живую
+func _borrow(t: Tile, seq: int) -> void:
+	if target_lod == 0:
+		return
+	var up := tile(target_lod, t.x >> target_lod, t.y >> target_lod)
+	if up.want_a >= seq or not visible_keys.has(up.k) or _lent.size() >= LENT_MAX or _lent.has(t.k):
+		return
+	_raise(t, seq)
+	for l in range(1, target_lod + 1):
+		_make_live(tile(l, t.x >> l, t.y >> l))
+	if t.ready and t.a >= seq:
+		t.chg = Rect2i(t.origin(), Vector2i(T, T))
+		_mark_parents(t)
+		t.chg = Rect2i()
+		return
+	if t.ready and t.surf == null:
+		_unload(t)
+	if not t.ready:
+		_lent[t.k] = true
+		_make_live(t)         # живую без картинки качаем первой, а придёт, _arrive передаст её выше
 
 func finish(s: PaintStroke) -> void:
 	if not s.over:
@@ -789,6 +827,7 @@ func _keep_house() -> void:
 		_unload(old)
 
 func _unload(t: Tile) -> void:
+	_lent.erase(t.k)
 	t.ready = false
 	t.c = null
 	t.m = null
@@ -843,7 +882,7 @@ func settled() -> bool:
 var hurry := false                # занавес закрыт: плавность не важна
 var _first = null                 # {ключ: версия на экране}
 func first_settled() -> bool:
-	if not started() or not known:
+	if not started() or not known or not _lent.is_empty():
 		return false
 	if _first == null:
 		_first = {}

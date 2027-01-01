@@ -1,6 +1,6 @@
 'use strict';
 /* Поток отрисовки. Держит всю стену в памяти на всех уровнях (около 300 МБ), кладёт порции строго по seq,
- * публикует готовые плитки не чаще раза в PUBLISH_MS и сохраняет снимки для перезапуска и отмены.
+ * публикует готовые плитки (когда, решает due) и сохраняет снимки для перезапуска и отмены.
  * У плитки два номера: v последняя порция, которая её задела (имя файла), a все порции до этого seq учтены.
  */
 const { parentPort, workerData } = require('worker_threads');
@@ -18,9 +18,9 @@ const R = createRenderer(at('shared', '../client/shared'), at('wall_renderer.was
 const PLANE = T * T * 4, FINE = 2; // уровни мельче FINE сжимаются с потерями
 
 const wall = NX.map((nx, l) => R.newCanvas(0, 0, nx, NY[l]));
-const info = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, (_, i) => ({ l, x: i % nx, y: Math.floor(i / nx), v: 0, a: 0, hash: null, last: 0, dirty: false, since: 0, at: 0, moved: false, chunks: 0, file: null })));
+const info = NX.map((nx, l) => Array.from({ length: nx * NY[l] }, (_, i) => ({ l, x: i % nx, y: Math.floor(i / nx), v: 0, a: 0, hash: null, last: 0, dirty: false, since: 0, at: 0, seen: 0, rush: false, moved: false, chunks: 0, file: null })));
 const tile = (l, x, y) => info[l][y * NX[l] + x];
-let applied = 0, busyMs = 0, rush = false, plans, asked = false;
+let applied = 0, busyMs = 0, crowd = 1, rush = false, plans, asked = false;
 const stale = new Set(), blocked = new Set(); // откат: номера плиток, которые ещё не собраны заново; плитки всех уровней, где они видны, их не публикуем
 
 // ---- снимки ----
@@ -78,8 +78,9 @@ function redo(seq, first, budget = 250) {
 // ---- что изменилось ----
 function touch(t, seq, urgent) {
   if (!t.dirty) { t.dirty = true; t.since = Date.now(); }
+  t.seen = Date.now();
   if (seq > t.last) t.last = seq;
-  if (urgent) t.at = t.since = 0;
+  if (urgent) t.rush = true; // отмена: не ждать сроков
 }
 /** Поднять изменения на мелкие уровни. Поля берутся у соседей, поэтому соседи тоже под вопросом: решит хэш */
 function lift() {
@@ -91,7 +92,7 @@ function lift() {
       const px = t.x >> 1, py = t.y >> 1;
       tile(l + 1, px, py).moved = true;
       for (let y = Math.max(py - 1, 0); y <= Math.min(py + 1, NY[l + 1] - 1); y++) {
-        for (let x = Math.max(px - 1, 0); x <= Math.min(px + 1, NX[l + 1] - 1); x++) touch(tile(l + 1, x, y), t.last, t.at === 0);
+        for (let x = Math.max(px - 1, 0); x <= Math.min(px + 1, NX[l + 1] - 1); x++) touch(tile(l + 1, x, y), t.last, t.rush);
       }
     }
   }
@@ -120,31 +121,43 @@ function encode(file, how, px) {
 }
 
 // ---- публикация ----
-const MAX_BACKLOG = 60;
+const MAX_BACKLOG = 60, NEAR_BACKLOG = 16, CALM = 4; // плиток в очереди на сжатие: потолок; сколько можно занять ближними; до скольких жмём не спеша
+/* Вблизи (уровни 0..2) чужие мазки идут людям живьём, плитка нужна только тем, кто придёт позже. Сжатие здесь самое дорогое, поэтому
+ * ждём, пока на плитке перестанут рисовать, но не дольше пяти сроков. Издалека видны одни плитки, там обновляем ровно,
+ * но при толпе до трёх раз реже: каждую такую плитку качает каждый. */
+function due(t, now) {
+  if (t.rush) return true;
+  if (now - t.at < (t.l < 3 ? publishMs : publishMs * 1.6 * crowd)) return false;
+  return t.l < 3 ? now - t.seen >= publishMs * 0.7 || now - t.since >= publishMs * 5 : now - t.since >= Math.min(300, publishMs);
+}
+let lifted = 0;
 function publish() {
   const now = Date.now(), urgent = rush;
   if (backlog() > MAX_BACKLOG) return;
   const t0 = performance.now();
-  lift();
+  if (urgent || now - lifted >= publishMs / 3) { lifted = now; lift(); } // уменьшать чаще незачем: издалека обновления редкие
   rush = false;
-  // При отмене важнее всего то, что видно на экране целиком, поэтому мелкие уровни вперёд
-  let full = false;
-  for (let i = 0; i < LODS && !full; i++) {
-    const l = urgent ? LODS - 1 - i : i;
-    for (const t of info[l]) {
-      if (!t.dirty || (blocked.size && blocked.has(t)) || now - t.at < (l < 3 ? publishMs : publishMs * 1.6) || now - t.since < Math.min(300, publishMs)) continue;
-      if (backlog() > MAX_BACKLOG) { rush = urgent; full = true; break; } // большой откат: остальное в следующий раз, иначе память займут сотни плиток
-      t.dirty = false; t.at = now;
-      const h = R.pack(wall[l], t.x, t.y), was = t.hash;
-      t.a = applied;
-      if (h !== was) { t.hash = h; t.v = Math.max(t.last, t.v + 1); }
-      const q = { l, x: t.x, y: t.y, v: t.v, a: t.a };
-      // Картинка та же, но её файл ещё может сжиматься: объявить можно только то, что уже на диске
-      if (h === was) { if (t.file) t.file.then(() => done.list.push(q)); else done.list.push(q); } else {
-        const file = t.file = encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, l < FINE ? 100 : 190, R.packed()).then(([c, m]) => { done.list.push(q); done.files++; done.bytes += c + m; done.slowMs = Math.max(done.slowMs, Date.now() - now); if (t.file === file) t.file = null; });
-      }
-      if (l === 0 && t.chunks >= snapChunks) done.snaps.push(saveSnap(t));
+  // Мелкие уровни вперёд: их видно на экране целиком, и других вестей у смотрящих издалека нет. Ближние могут подождать, начиная с самых заждавшихся
+  const ready = [];
+  for (let l = LODS - 1; l >= 0; l--) {
+    const row = info[l].filter((t) => t.dirty && !(blocked.size && blocked.has(t)) && due(t, now));
+    ready.push(...(l < 3 ? row.sort((p, q) => p.since - q.since) : row));
+  }
+  for (const t of ready) {
+    const { l } = t, n = backlog();
+    if (n > MAX_BACKLOG) { rush = urgent; break; } // большой откат: остальное в следующий раз, иначе память займут сотни плиток
+    if (l < 3 && n >= NEAR_BACKLOG && !t.rush) continue;
+    t.dirty = t.rush = false; t.at = now;
+    const h = R.pack(wall[l], t.x, t.y), was = t.hash;
+    t.a = applied;
+    if (h !== was) { t.hash = h; t.v = Math.max(t.last, t.v + 1); }
+    const q = { l, x: t.x, y: t.y, v: t.v, a: t.a };
+    // Картинка та же, но её файл ещё может сжиматься: объявить можно только то, что уже на диске
+    if (h === was) { if (t.file) t.file.then(() => done.list.push(q)); else done.list.push(q); } else {
+      const how = n > CALM ? (l < FINE ? 201 : 202) : l < FINE ? 100 : 190;
+      const file = t.file = encode(`${data}/tiles/1/${l}/${t.x}_${t.y}_${t.v}`, how, R.packed()).then(([c, m]) => { done.list.push(q); done.files++; done.bytes += c + m; done.slowMs = Math.max(done.slowMs, Date.now() - now); if (t.file === file) t.file = null; });
     }
+    if (l === 0 && t.chunks >= snapChunks) done.snaps.push(saveSnap(t));
   }
   busyMs += performance.now() - t0;
 }
@@ -187,7 +200,7 @@ function handle(m) {
       lift();
       // Опубликованное отстаёт от журнала: обновить. Остальное уже лежит в файлах
       for (const row of info) for (const t of row) {
-        t.dirty = t.last > t.a; t.since = t.at = 0;
+        t.dirty = t.rush = t.last > t.a;
         if (!t.dirty) t.hash = R.pack(wall[t.l], t.x, t.y);
       }
       parentPort.postMessage({ op: 'ready', ms: Math.round(performance.now() - t0), later: stale.size });
@@ -195,6 +208,7 @@ function handle(m) {
       setInterval(() => publish(), Math.min(250, publishMs));
       return;
     }
+    case 'people': crowd = Math.max(1, Math.min(3, m.n / 200)); return;
     case 'begin': R.begin(wall[0], m.s, m.sid); return;
     case 'chunk': // m.pts нет: конец мазка
       applied = m.seq;
