@@ -10,11 +10,11 @@ const ru = saved ? saved === 'ru' : /^(ru|uk|be|kk)/.test(navigator.language || 
 const X = ru ? {
   title: 'Стена Леннона: таймлапс', home: 'Рисовать', follow: 'За кистью', followL: 'Следить за кистью', share: 'Ссылка на этот момент', again: 'Ещё раз', load: 'Загружаю историю', wait: 'Догружаю',
   fail: 'Не получилось загрузить историю', empty: 'На стене ещё никто не рисовал', zero: 'До первого гостя', play: 'Пуск', pause: 'Пауза', restart: 'Сначала', speed: 'Скорость',
-  in: 'Ближе', out: 'Дальше', all: 'Вся стена', line: 'Перемотка', copied: 'Ссылка скопирована', strokes: 'мазков', r0: 'Всё время', r1: 'Сутки', r2: 'Час', view: 'Стена',
+  in: 'Ближе', out: 'Дальше', all: 'Вся стена', line: 'Перемотка', copied: 'Ссылка скопирована', strokes: 'мазков', r0: 'Всё время', r1: 'Сутки', r2: 'Час', view: 'Стена', on: 'Включить звук', off: 'Выключить звук',
 } : {
   title: 'Lennon Wall timelapse', home: 'Paint', follow: 'Follow the brush', followL: 'Follow the brush', share: 'Link to this moment', again: 'Try again', load: 'Loading the history', wait: 'Loading',
   fail: 'Could not load the history', empty: 'Nobody has painted here yet', zero: 'Before the first visitor', play: 'Play', pause: 'Pause', restart: 'Start over', speed: 'Speed',
-  in: 'Zoom in', out: 'Zoom out', all: 'Whole wall', line: 'Timeline', copied: 'Link copied', strokes: 'strokes', r0: 'All time', r1: 'Last day', r2: 'Last hour', view: 'Wall',
+  in: 'Zoom in', out: 'Zoom out', all: 'Whole wall', line: 'Timeline', copied: 'Link copied', strokes: 'strokes', r0: 'All time', r1: 'Last day', r2: 'Last hour', view: 'Wall', on: 'Turn sound on', off: 'Turn sound off',
 };
 document.documentElement.lang = ru ? 'ru' : 'en';
 document.title = X.title;
@@ -157,7 +157,7 @@ function seen(l, x0 = cx - vw / 2 / z, y0 = cy - vh / 2 / z, x1 = cx + vw / 2 / 
 
 // ---- кадр ----
 let prev = 0, slow = 0, opened = false, drew = -1;
-const heads = (s) => { const h = ix.heads[s] || [], out = []; for (let i = 0; i < h.length; i += 4) out.push({ x: h[i], y: h[i + 1], c: '#' + h[i + 2].toString(16).padStart(6, '0'), r: h[i + 3] }); return out; };
+const heads = (s) => { const h = ix.heads[s] || [], out = []; for (let i = 0; i < h.length; i += 4) out.push({ x: h[i], y: h[i + 1], c: '#' + h[i + 2].toString(16).padStart(6, '0'), r: h[i + 3], v: ix.tools?.[s]?.[i / 4] ?? -1 }); return out; };
 let focus = null, lost = 0;
 function track(s, dt) { // камера за кистью: держимся одного художника, пока он рисует
   if (s !== track.s) {
@@ -189,6 +189,7 @@ function frame(now) {
     if (shownLod !== l) { shownLod = l; dirty = true; }
     pos = goal; slow = 0;
     if (!opened) { opened = true; $('first').style.opacity = 0; setTimeout(() => { $('first').hidden = true; }, 350); }
+    if (playing) noise(s);
     if (playing && pos >= last) setPlay(false);
   } else {
     slow += dt;
@@ -220,10 +221,46 @@ function paint(l, layers, s) {
   if (!playing) return;
   // где сейчас рисуют
   for (const q of heads(s)) {
+    if (q.v === 8) continue; // потёк
     const x = X0 + q.x * z, y = Y0 + q.y * z, r = Math.max(q.r * z, 5 * dpr);
     g.beginPath(); g.arc(x, y, r + 3 * dpr, 0, 7); g.lineWidth = 4.5 * dpr; g.strokeStyle = '#000a'; g.stroke(); g.lineWidth = 2.5 * dpr; g.strokeStyle = q.c === '#000000' ? '#fff' : q.c; g.stroke();
   }
 }
+
+// ---- звук: те же записи, что в игре. Своим голосом звучит каждый инструмент, громче тот, кто ближе к середине кадра ----
+const SND = window.wallSound, VOICE = ['spray', 'brush', 'marker', 'chalk', 'roller', 'splash', 'palm', 'spray'], hit = {};
+function noise(s) {
+  if (!SND) return;
+  const w = vw / z, h = vh / z, calm = Math.min(1, 2600 / w + 0.3) / Math.sqrt(Math.max(1, speed)), best = new Map();
+  SND.away(Math.min(1, w / 9000));
+  for (const q of heads(s)) {
+    if (q.v < 0 || q.v > 7) continue;
+    const dx = (q.x - cx) / w * 2, dy = (q.y - cy) / h * 2, vol = Math.min(1, Math.max(0, 1.6 - Math.hypot(Math.max(0, Math.abs(dx) - 0.5), Math.max(0, Math.abs(dy) - 0.5)) * 1.2)) * calm;
+    if (vol > 0.02 && vol > (best.get(q.v)?.vol || 0)) best.set(q.v, { vol, side: Math.min(0.8, Math.max(-0.8, dx * 0.7)), r: q.r });
+  }
+  for (const [v, q] of best) {
+    const big = Math.min(1, q.r / (v === 4 ? 160 : v === 0 ? 110 : v === 5 ? 256 : 70));
+    if (v === 5 || v === 6) { // ведро и ладонь: один удар на мазок, не чаще десяти в секунду
+      if (s === noise.s || performance.now() - (hit[v] || 0) < 100) continue;
+      hit[v] = performance.now(); SND.once(VOICE[v], q.vol * 0.8, v === 5 ? 1.35 - 0.5 * big : 1, q.side);
+    } else SND.hold(`${VOICE[v]}@${v}`, q.vol * (v === 7 ? 0.35 : 0.5 + 0.2 * big), (v === 7 ? 1.4 : 1.12) - 0.22 * big, q.side);
+  }
+  noise.s = s;
+}
+const LOUD = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM16.500 9q2 3 0 6M19 6q4 6 0 12"/></svg>', MUTE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9zM17 9.500l5 5M22 9.500l-5 5"/></svg>';
+const heard = () => SND.isOn() && SND.stat().state === 'running';
+let face = '';
+function soundFace() { // браузер не даёт звуку начаться до первого касания: до него кнопка жёлтая
+  const on = heard(), ask = SND.isOn() && !on, f = `${on}${ask}`;
+  if (f === face) return; face = f;
+  const b = $('sound'); b.innerHTML = (on ? LOUD : MUTE) + (ask ? `<span class="t">${X.on}</span>` : ''); b.classList.toggle('ask', ask); b.setAttribute('aria-label', on ? X.off : X.on); b.title = on ? X.off : X.on;
+}
+if (SND) {
+  let was = false;
+  $('sound').addEventListener('pointerdown', () => { was = !$('sound').classList.contains('ask'); });
+  $('sound').onclick = (e) => { if (was || (!e.detail && heard())) SND.set(!SND.isOn()); was = false; soundFace(); }; // первое касание уже включило звук само
+  soundFace(); setInterval(soundFace, 250); SND.wake();
+} else $('sound').hidden = true;
 
 // ---- время ----
 const clock = new Intl.DateTimeFormat(ru ? 'ru' : 'en', { hour: '2-digit', minute: '2-digit', hour12: false }), day = new Intl.DateTimeFormat(ru ? 'ru' : 'en', { day: 'numeric', month: 'long' });

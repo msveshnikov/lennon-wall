@@ -4,10 +4,11 @@
 (() => {
   'use strict';
   const KEY = 'wall.mute', LOOPS = ['spray', 'marker', 'chalk', 'brush', 'roller', 'street'], HITS = ['shake', 'splash', 'palm', 'pick', 'lid', 'card'], PAD = 0.1, EDGE = 0.3;
+  const HOME = new URL('sfx/', document.currentScript.src).href; // страница таймлапса лежит папкой глубже
   const keep = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* без памяти */ } } };
   let ctx = null, master, squeeze, muted = keep.get(KEY) === '1', street = null, far = 0.5;
   const buf = {}, live = new Map(), hist = [];
-  const load = (n) => fetch(`sfx/${n}.mp3`).then((r) => { if (!r.ok) throw new Error(n); return r.arrayBuffer(); }).then((b) => new Promise((ok, no) => ctx.decodeAudioData(b, ok, no))).then((b) => { buf[n] = b; });
+  const load = (n) => fetch(`${HOME}${n}.mp3`).then((r) => { if (!r.ok) throw new Error(n); return r.arrayBuffer(); }).then((b) => new Promise((ok, no) => ctx.decodeAudioData(b, ok, no))).then((b) => { buf[n] = b; });
   function start() {
     if (!ctx) {
       const A = window.AudioContext || window.webkitAudioContext;
@@ -61,6 +62,7 @@
     /** 0 = стоим вплотную, 1 = отошли далеко: улица слышнее */
     away(k) { if (Math.abs(k - far) > 0.03) { far = k; if (ctx) level(); } },
     isOn: () => !muted,
+    wake: start,
     set(on) {
       muted = !on; keep.set(KEY, on ? '0' : '1');
       if (!ctx) return;

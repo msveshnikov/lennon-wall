@@ -6,7 +6,7 @@ const check = (ok, t) => { if (!ok) bad++; console.log(ok ? '  да ' : '  НЕ�
 const make = (name, upto) => { const d = `${tmp}/${name}`; fs.mkdirSync(d); fs.symlinkSync(path.join(root, 'build/zero'), d + '/zero'); const s = new DatabaseSync(src, { readOnly: true }); s.exec(`VACUUM INTO '${d}/wall.db'`); s.close(); cutTo(name, upto); return name; };
 const sql = (name, q) => { const d = new DatabaseSync(`${tmp}/${name}/wall.db`); d.exec(q); d.close(); };
 const cutTo = (name, upto) => sql(name, `DELETE FROM chunks WHERE seq > ${upto}; DELETE FROM strokes WHERE id NOT IN (SELECT stroke FROM chunks)`);
-const run = (name) => execFileSync('node', ['--no-warnings', `${root}/server/history.js`], { env: { ...process.env, DATA: `${tmp}/${name}`, OUT: `${tmp}/${name}/out`, STATE: `${tmp}/${name}/state`, LAG: '0' } }).toString().trim();
+const run = (name) => execFileSync('node', ['--no-warnings', `${root}/server/history.js`], { env: { ...process.env, DATA: `${tmp}/${name}`, OUT: `${tmp}/${name}/out`, STATE: `${tmp}/${name}/state`, LAG: '0', FREE: '0' } }).toString().trim();
 // содержимое дорожек: номер шага, место и картинка, без имён файлов и без деления на полные кадры
 const look = (name) => { const o = `${tmp}/${name}/out`, ix = JSON.parse(fs.readFileSync(o + '/index.json')), h = crypto.createHash('sha1'); for (const f of ix.files) { const b = fs.readFileSync(`${o}/${f[3]}.bin`); if (b.length !== f[6]) throw new Error('размер ' + f); h.update(f.slice(0, 3).join() + f.slice(4).join()).update(b); } return { ix, hash: h.digest('hex'), files: fs.readdirSync(o).length }; };
 const full = +N, s = new DatabaseSync(src, { readOnly: true });
