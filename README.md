@@ -1,91 +1,50 @@
-# Стена Леннона
-Общая стена для граффити в вебе. Диздок: `docs/Wall_GDD.md`. Адрес: https://maxims.top/wall/
+<div align="center">
 
-Сделаны **все этапы, 0–5**: сверка клиента и сервера, вся стена с инструментами, общая стена с сохранением, модерация, красота (предметы, улица, звук, два языка), нагрузка и счёт людей. Что дальше, список «Потом» в конце раздела 11 диздока, только по слову владельца.
+<img src="assets/cover.jpg" alt="The Lennon Wall in Prague, covered with graffiti, in a street with plane trees" width="100%">
 
-## Где что
-- `client/` Godot 4.8, Compatibility, веб без потоков
-  - `scripts/main.gd` ввод и инструменты, `ui.gd` интерфейс, `wall_view.gd` улица и камера, `stencil_card.gd` трафарет
-  - `scripts/wall_canvas.gd` плитки: спящая (файл сервера) и живая (файл + куски мазков новее него); `tile_surface.gd` одна живая плитка
-  - `scripts/net.gd` связь, `outbox.gd` нарезка своего мазка на куски
-  - `scripts/stroke_path.gd` + `shaders/dab.gdshader` формула мазка, пара к `renderer/src/lib.rs` (см. `BRUSH_SPEC.md`)
-- `renderer/` эталон на Rust → WASM (`~/.cargo/bin/cargo build --release --target wasm32-unknown-unknown`)
-- `client/web/` загрузчик страницы: `load.js` (занавес, загрузка плиток вместе с движком), `decode.js` + `decoder/` (Rust → `decode.wasm`, распаковка WebP в рабочих потоках, бит в бит как libwebp)
-- `client/web/sound.js` + `sfx/` звук мимо движка: `wallSound.hold()` каждый кадр, пока ведут, `once()` удары. Качается после первого касания, выключенный не качается вовсе. Папка `client/web` закрыта от Godot файлом `.gdignore`
-- Язык и «звук выключен» помнит браузер (`localStorage`: `wall.lang`, `wall.mute`, `wall.seen`), кнопка с тремя чертами
-- `encoder/` Rust + libwebp, процесс `wall-encoder` (уровни 0–1 без потерь, дальше q90)
-- `server/` Node, служба `wall-server` на 8097. `server.js` сеть, протокол (описан в начале файла) и ограничения; `store.js` журнал SQLite; `painter.js` поток с эталоном, держит всю стену в памяти (~430 МБ); `desk.js` поток модератора (чей мазок под точкой); `admin.js` и `admin/` страница модератора; `backup.js` копия
-- `~/wall-data` журнал `wall.db`, снимки и плитки. **Это сама стена**, копия каждую ночь, см. ниже
+# 🎨 Lennon Wall · Стена Леннона
 
-## Как устроена общая стена
-- Мазок идёт кусками, у каждого куска общий номер `seq`. Журнал куска пишется раньше, чем плитка
-- У плитки два номера: `v` версия файла, `a` «все куски до этого номера уже учтены». Клиент выбрасывает куски ≤ `a`, остальные рисует поверх
-- Куски получают те, чей экран рядом, сразу. Плитка вблизи (уровни 0–2) нужна только тем, кто придёт позже, поэтому публикуется, когда на ней 2 с не рисуют, но не позже 15 с (`due` в `painter.js`)
-- На дальних уровнях видны только плитки: чужое там появляется с задержкой около 5 с, при сотнях людей до 15 с
-- Отмена: последние 20 своих мазков, не старше 60 с; сервер пересобирает плитку из снимка и журнала
-- После перезапуска `seq` прыгает на 1000
+**One graffiti wall. The whole world paints it, live.**
 
-## Нагрузка
-Цель этапа 5: 100 рисуют и 500 смотрят на этом же сервере. Замер `node tests/load.js 100 500 60` (боты и сервер на одной машине, 1 января 2027):
-чужой мазок у зрителя через 33 мс, у 95% до 82 мс (цель 200); процессор сервера около 190% из 400%, памяти до 560 МБ; плитка для новых людей через 6 с, издалека 7 с. 150 рисующих и 600 смотрящих: 71 и 180 мс, но поток отрисовки занят целиком, плитки отстают до 40 с. Это потолок.
-- Узкое место: поток отрисовки (`painter.js`), около 1,4 мс на порцию. Дальше делить стену на два потока
-- Плитки с диска отдаёт nginx, сервер отдаёт их сам только в проверках. Настройки сайта: `/etc/nginx/sites-available/maxims.top`, число соединений в `/etc/nginx/nginx.conf`
-- Сообщения людям копятся 15 мс и уходят одной записью, кадр WebSocket собирается один раз на всех (`frame`, `flush`)
-- Под нагрузкой плитки жмутся быстрым способом (201 и 202 в `encoder`): вблизи так же без потерь, файл на четверть больше
-- Клиент перекачивает то, что и так видит верно, реже: сроки в `wall_canvas.gd`, `_needs`; те же сроки у ботов
-- Трафик в толпе большой: до 0,5 МБ/с на человека, который ходит по стене, где рисуют сто человек
-- Раз в минуту, если рисовали, служба пишет строку `"ev":"tiles"`: `lagMs` опоздание потока связи, `slowestMs` самое долгое сжатие, `people`, `chunks`, `sentMb`. Потолок подключений `SESSIONS`, 800
+Grab a spray can, draw on the same 20-metre wall as everybody else, and come back tomorrow: your paint is still there.
 
-## Счёт людей
-Страница модератора, вкладка «Люди»: по дням пришли, рисовали, сколько времени, вернулись назавтра и через неделю (на 7–13-й день), жалобы, откаты. Считает сервер (`visits.js`, таблицы `days` и `peaks` в той же базе). Человек = хэш ключа в его браузере, адресов нет. Заходы с самого сервера (`127.0.0.1`) не в счёт. Дни до 1 января 2027 восстановлены по журналу, там только рисовавшие.
+[![Play in browser](https://img.shields.io/badge/▶_paint-in_browser-ff2d86?style=for-the-badge)](https://maxims.top/wall/)
+![Godot 4.8](https://img.shields.io/badge/Godot-4.8-478cbf?style=for-the-badge&logo=godotengine&logoColor=white)
+![Rust](https://img.shields.io/badge/Rust-WASM-dea584?style=for-the-badge&logo=rust&logoColor=black)
+![No sign-up](https://img.shields.io/badge/free-no%20app%2C%20no%20sign--up-6c5ce7?style=for-the-badge)
 
-## Вход и приближение
-- Стену закрывает занавес, пока на экране не будет всего нарисованного: сервер шлёт `114 placed`, когда отдал всё для первого вида, игра ждёт свои плитки и вызывает `wallTiles.show()`. Чужое непрерывное рисование занавес не держит (`first_settled`)
-- Начальный рисунок грузится тремя пачками `base/pack_*.bin` (`tools/pack_base.py`), нарисованное людьми плитками. Потом в фоне вся стена, до 60 МБ на телефоне и 160 на компьютере, при экономии трафика нет
-- `wall_canvas.gd` `_ahead`: соседние уровни вокруг середины экрана распакованы заранее
+</div>
 
-## Модерация
-- https://maxims.top/wall/admin. Пароль: `node tools/password.js ~/wall-data [пароль]` (печатает новый, перезапуск не нужен, старые входы сбрасываются); хранится только хеш в `~/wall-data/admin.json`
-- Ничего не удаляется: у скрытых мазков `strokes.hidden` = номер действия, отмена действия возвращает ровно их. Свои отмены автора так не вернуть
-- Откат пересобирает плитки порциями по ~250 мс, рисующим не мешает; сто мазков по всей стене до минуты
-- Жалоба приходит в Telegram за 1–2 минуты: правило Grafana `wall-flag` читает строку `"ev":"flag"` из журнала. Создать заново или поменять: `python3 tools/grafana/flag_alert.py`. Вид этой строки в `server.js` не менять без правила
-- Бан по ключу человека; новые люди с того же адреса час только смотрят
+## What you can do
 
-## Копии
-- `~/backup.sh` (cron, 01:00) → `google-drive/backup/wall-<день недели>.tar`, итог в `journalctl -t backup`
-- Восстановить: `tools/restore.sh <файл.tar> <пустая папка>`, затем остановить службу, подменить `~/wall-data`, запустить
+- Eight tools: spray can, marker, chalk, brush, roller, roller on a pole, bucket of paint and your own palm
+- Cardboard stencils: heart, dove, peace sign, star, flower, guitar, hand
+- Real paint: layers, gloss, relief and drips in the light of the street
+- See other people's strokes appear while they paint
+- Works on phones and computers, in English and Russian
 
-- `assets/source_photos/` фотографии с прохожими, не в git и не публиковать
+## How it works
 
-## Начальный рисунок
-`tools/align_a.py`, `rectify.py` → `make_canvas.py` (полотно 10240×2560 из фото) → `cut_tiles.py` (плитки 264×264, `build/base`, меняя рисунок, поднять `v` в манифесте).
-Текстуры: `make_textures.py` (брызги, щетина), `make_textures2.py` (остальное; нужны PNG трафаретов: `assets/svg/stencils.py build/sten`, потом `tools/raster.js`). Мостовая: `tools/make_cobble.py`. Значки кнопок: `assets/svg/icons.py client/assets/ui`, шрифт `assets/svg/font.py`.
+- **The client** is Godot 4.8 for the web. Strokes are drawn by a shader.
+- **The server** is Node. It draws every stroke again with a reference renderer in Rust (WebAssembly) that follows the same formula as the shader, so everybody sees the same wall.
+- **The journal** of strokes in SQLite is the source of truth: the wall can be rebuilt from it, and all the work of one vandal can be rolled back without touching the strokes of others.
+- **The wall** is 10240 × 2560 px, cut into tiles with seven levels of detail. The server writes them as WebP, nginx serves them.
+- **Load:** 100 people painting and 500 watching on one 4-core server; 95% of other people's strokes arrive within about 90 ms.
 
-## Предметы и улица (Blender, без видеокарты)
-`. build/env.sh; $P assets/blender/masks.py build/props` (запускать из `assets/blender`), затем `SPP=200 blender -b --factory-startup -P assets/blender/props.py -- $PWD/build/props [имя]`, так же `crate.py` → `build/crate`, `$P assets/blender/pack.py`. Улица: `trees.py` → `build/street`, `$P tools/make_street.py`.
-Предмет снят дважды, с чёрной и белой краской; `prop.gdshader` складывает их в любой цвет: A + B * краска. Звуки: `$P assets/sfx/make.py`.
+| Folder | What is inside |
+|---|---|
+| `client/` | Godot project, page loader, sound |
+| `renderer/` | Reference brush renderer, Rust → WASM |
+| `encoder/`, `decoder/` | WebP tiles: writing on the server, reading in the browser |
+| `server/` | Network, journal, painter thread, moderator page |
+| `assets/` | Blender scripts for the tools and the trees, icons, sound sources |
+| `tests/` | Parity, multiplayer, rollback, load and browser tests |
+| `tools/` | Build, deploy, textures, promo film |
 
-## Проверки
-- `tests/parity.sh` шейдер против эталона, поля плиток, пересборка
-- `tests/view.sh <папка>` снимки улицы; `SCENE=ui tests/view.sh <папка>` один интерфейс на пяти экранах, минута
-- `tests/journal.sh` боты, kill -9, отмена, вход посреди мазка: стена байт в байт равна проигранному заново журналу
-- `tests/run_e2e.sh <папка> two` три настоящих браузера и перезапуск сервера; `tests/abuse.js <порт>` мусор и флуд, **только временный сервер**
-- `node tests/live.js <папка>` живой сайт: мазок и отмена (следа не остаётся, если дошёл до конца)
-- `tests/all.sh <папка>` всё подряд, минут 20. Отдельно: `rollback.js` готовность этапа 3, `run_e2e.sh <папка> mod|first|enter|sound` жалоба и модератор, первый кадр, вход при чужом рисовании, звук и язык; `stress.js` нагрузка; `backup.js` копия и восстановление; `load.js <рисуют> <смотрят> <секунд>` нагрузка; `visits.js` счёт людей; `run_e2e.sh <папка> crowd` настоящая игра среди пятнадцати ботов
-- Перед командами: `. build/env.sh`
-- `tests/native.sh <папка> [ШxВ]` весь сценарий без браузера; `tests/run_e2e.sh <папка> phone|low|wide|flow '?noscale'` браузер с касаниями
-- На сайте: `?autotest=1` сам рисует всем подряд, `?noscale` не снижает чёткость на слабой видеокарте, листва замирает, подсказки новичку нет
-- Выкладка: `tools/deploy.sh`, вместе с сервером `tools/deploy.sh server`. Голову страницы (SEO, карточка соцсетей) пишет `tools/page.py`, картинка `assets/cover.jpg` из `client/tests/cover.tscn`. Замеры с устройств: `journalctl -u wall-server -o cat | grep '"stage":2'`
-- Промо-ролик (стена говорит сама): `tools/promo`, как пересобрать: `tools/promo/README.md`
+The initial painting was made from the author's own photos of the real wall in Prague. The raw photos show passers-by, so they are not in the repository, and neither are the finished base tiles built from them: a fresh clone needs its own starting picture (`tools/make_canvas.py`, `tools/cut_tiles.py`).
 
-## Ловушки
-- `HTTPRequest.accept_gzip = false`: в вебе ответ уже распакован браузером
-- Неосвещаемый материал в Compatibility выводится без перевода в sRGB, переводим в шейдере сами
-- WebP с прозрачностью: `exact=True` и `min(rgb, a)`, иначе светлая кайма по краям краски
-- MultiMesh без `use_colors` даёт чёрный цвет
-- Мазок может лечь на плитку, которая ещё не загружена: без проверки `soft` в `first_settled` вокруг него на миг видна серая дыра
-- Пока кто-то рисует, уровни мельче экранного не пересчитываются, ждать `settled()` на живой стене нельзя
-- Без видеокарты кадр длится 0,2–1 с, поэтому в тестах считать кадры, а не секунды
-- Поток отрисовки обязан отдавать управление: Node разбирает накопленные сообщения за один присест, и под нагрузкой плитки не публиковались совсем. Поэтому своя очередь ломтями по 40 мс в `painter.js`
-- Версию плитки объявлять только после записи файла, даже если картинка не изменилась (`t.file`)
-- Мини-карта держит в отрисовке холсты живых плиток: отдал холст, сразу перерисуй её (`map_stale`), иначе белое пятно
+Developer notes, in Russian: [docs/DEV.md](docs/DEV.md), the brush formula: [BRUSH_SPEC.md](BRUSH_SPEC.md), the design document: [docs/Wall_GDD.md](docs/Wall_GDD.md).
+
+## The talking wall
+
+The 43-second promo film, where the wall speaks for itself, is made by code too: a small Rust renderer for the wall, Blender for the tools, and the real game on the phone screen. See [tools/promo](tools/promo/README.md).
