@@ -76,6 +76,7 @@
 - `tests/native.sh <папка> [ШxВ]` весь сценарий без браузера; `tests/run_e2e.sh <папка> phone|low|wide|flow '?noscale'` браузер с касаниями
 - На сайте: `?autotest=1` сам рисует всем подряд, `?noscale` не снижает чёткость на слабой видеокарте, листва замирает, подсказки новичку нет
 - Выкладка: `tools/deploy.sh`, вместе с сервером `tools/deploy.sh server`. Голову страницы (SEO, карточка соцсетей) пишет `tools/page.py`, картинка `assets/cover.jpg` из `client/tests/cover.tscn`. Замеры с устройств: `journalctl -u wall-server -o cat | grep '"stage":2'`
+- Промо-ролик (стена говорит сама): `tools/promo`, как пересобрать: `tools/promo/README.md`
 
 ## Ловушки
 - `HTTPRequest.accept_gzip = false`: в вебе ответ уже распакован браузером
