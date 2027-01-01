@@ -10,6 +10,7 @@ Grab a spray can, draw on the same 20-metre wall as everybody else, and come bac
 
 [![Play in browser](https://img.shields.io/badge/▶_paint-in_browser-ff2d86?style=for-the-badge)](https://maxims.top/wall/)
 [![Trailer](https://img.shields.io/badge/▶_trailer-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/ZT7N0vSUErg)
+[![Timelapse](https://img.shields.io/badge/▶_timelapse-every_stroke-ffd21f?style=for-the-badge)](https://maxims.top/wall/history/)
 ![Godot 4.8](https://img.shields.io/badge/Godot-4.8-478cbf?style=for-the-badge&logo=godotengine&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-WASM-dea584?style=for-the-badge&logo=rust&logoColor=black)
 ![No sign-up](https://img.shields.io/badge/free-no%20app%2C%20no%20sign--up-6c5ce7?style=for-the-badge)
