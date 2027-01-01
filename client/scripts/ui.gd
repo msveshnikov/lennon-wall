@@ -27,7 +27,7 @@ const TXT := {
 		"flag": "Коснись рисунка, на который жалуешься", "why": "Что не так с этим рисунком?", "why0": "Оскорбление или ненависть", "why1": "Непристойность",
 		"why2": "Реклама или спам", "why3": "Испортили чужую работу", "why4": "Другое", "back": "Передумал",
 		"flag0": "Жалоба отправлена, модератор посмотрит", "flag1": "Это начальный рисунок стены. Его можно закрасить", "flag2": "Жалоб уже достаточно, спасибо",
-		"sound1": "Звук включён", "sound0": "Звук выключен", "menu": "Звук и язык", "mix": "Смешать свой цвет", "size": "Размер", "stencil": "Трафареты", "pipette": "Пипетка", "undo": "Отменить", "eye": "Спрятать всё лишнее", "handb": "Рука",
+		"sound1": "Звук включён", "sound0": "Звук выключен", "menu": "Звук, язык и таймлапс", "history": "Таймлапс стены", "mix": "Смешать свой цвет", "size": "Размер", "stencil": "Трафареты", "pipette": "Пипетка", "undo": "Отменить", "eye": "Спрятать всё лишнее", "handb": "Рука",
 		"hello1": "Рисуй одним пальцем. Двумя двигай стену и приближай", "hello0": "Рисуй мышью. Колесо приближает, правая кнопка двигает стену",
 		"mute1": "Рисовать на стене тебе больше нельзя, смотреть можно", "mute2": "С этого адреса рисовать пока нельзя, попробуй через час"},
 	"en": {"spray": "Spray can", "marker": "Marker", "chalk": "Chalk", "brush": "Brush", "roller": "Roller", "pole": "Pole roller",
@@ -41,7 +41,7 @@ const TXT := {
 		"flag": "Touch the painting you want to report", "why": "What is wrong with this painting?", "why0": "Insult or hate", "why1": "Obscene",
 		"why2": "Ads or spam", "why3": "Ruined someone's work", "why4": "Something else", "back": "Never mind",
 		"flag0": "Report sent, a moderator will look at it", "flag1": "This is the wall's original artwork. You can paint over it", "flag2": "That is enough reports for now, thank you",
-		"sound1": "Sound is on", "sound0": "Sound is off", "menu": "Sound and language", "mix": "Mix your own colour", "size": "Size", "stencil": "Stencils", "pipette": "Colour picker", "undo": "Undo", "eye": "Hide the tools", "handb": "Hand",
+		"sound1": "Sound is on", "sound0": "Sound is off", "menu": "Sound, language, timelapse", "history": "Wall timelapse", "mix": "Mix your own colour", "size": "Size", "stencil": "Stencils", "pipette": "Colour picker", "undo": "Undo", "eye": "Hide the tools", "handb": "Hand",
 		"hello1": "Paint with one finger. Move and zoom the wall with two", "hello0": "Paint with the mouse. The wheel zooms, the right button moves the wall",
 		"mute1": "You can no longer paint on this wall, but you can look", "mute2": "Painting from this address is paused, try again in an hour"},
 }
@@ -395,6 +395,13 @@ func _build_menu() -> void:
 		q.text = l[1]
 		h.add_child(q)
 		_menu_rows[l[0]] = q
+	var f := _icon_button("history", func(): action.emit("history"))   # как менялась стена: client/web/history
+	f.custom_minimum_size = Vector2(216, 50)
+	f.get_child(0).set_anchors_and_offsets_preset(Control.PRESET_LEFT_WIDE, Control.PRESET_MODE_MINSIZE, 11)
+	f.get_child(0).custom_minimum_size.x = 28
+	f.alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	v.add_child(f)
+	_menu_rows.history = f
 
 func toggle_menu() -> void:
 	var on := not _menu.visible
@@ -425,6 +432,7 @@ func _relabel() -> void:
 		g.get_child(i).text = t["why%d" % i] if i < 5 else t.back
 	_menu_rows.sound.text = t["sound%d" % int(sound_on)]
 	_menu_rows.sound.get_child(0).texture = load("res://assets/ui/b_%s.svg" % ("sound" if sound_on else "mute"))
+	_menu_rows.history.text = t.history
 	_paint_button(_menu_rows.ru, lang == "ru")
 	_paint_button(_menu_rows.en, lang == "en")
 

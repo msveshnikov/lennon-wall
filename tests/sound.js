@@ -20,6 +20,8 @@ const { chromium } = require(process.env.PW);
   for (const i of [1, 2, 3, 4]) { await tool(i); await during(names[i]); }
   await tool(6); await tap(200, 350); await wait(900); await tool(7); await tap(230, 300); await wait(400); s = await stat(); check(s.hist.includes('!splash') && s.hist.includes('!palm') && s.hist.includes('!pick'), 'ведро, ладонь и выбор предмета слышны'); await tool(0); check((await stat()).hist.includes('!shake'), 'баллончик встряхнули');
   await tap(304, 133); await shot('menu'); await tap(280, 210); check((await stat()).muted, 'звук выключен'); await tap(235, 268); await wait(500); await shot('ru'); check(await p.evaluate(() => window.wallTiles.lang()) === 'ru', 'язык сменился на русский');
+  let tab = null; c.once('page', (q) => { tab = q; });
+  await tap(258, 323); await wait(900); check(tab && /\/history\/$/.test(tab.url()), 'таймлапс открывается из меню: ' + (tab && tab.url())); if (tab) await tab.close();
   asked.length = 0; await open('?state'); await tap(195, 330); await wait(1500); check(asked.length === 0 && (await stat()).muted && await p.evaluate(() => window.wallTiles.lang()) === 'ru', 'после перезагрузки помнит язык и тишину, файлы не качает'); await shot('again');
   check(!errs.length, 'ошибок в консоли: ' + errs.length + ' ' + errs.slice(0, 3).join(' | ')); console.log(bad ? 'ИТОГ: ОШИБКИ ' + bad : 'ИТОГ: всё верно'); await b.close(); process.exit(bad ? 1 : 0);
 })().catch((e) => { console.error(e); process.exit(1); });

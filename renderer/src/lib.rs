@@ -131,6 +131,9 @@ struct State {
     mist: Mist,
 }
 
+/// Куда легли отпечатки: нужно только истории стены (history/)
+#[cfg(feature = "track")]
+pub static mut TRACK: Vec<[f32; 4]> = Vec::new();
 static mut STATE: Option<State> = None;
 
 #[allow(static_mut_refs)]
@@ -714,6 +717,11 @@ fn put(s: &mut State, id: usize, sid: u32) {
     let n = TILE as f32;
     for d in &o.dabs {
         let e = extent(&s.cfg, &o.stroke, d);
+        #[cfg(feature = "track")]
+        #[allow(static_mut_refs)]
+        unsafe {
+            TRACK.push([d.x - e.0, d.y - e.1, d.x + e.0, d.y + e.1]);
+        }
         let x0 = (((d.x - e.0) / n).floor() as i32 - cv.tx).max(0);
         let x1 = (((d.x + e.0) / n).floor() as i32 - cv.tx).min(cv.nx - 1);
         let y0 = (((d.y - e.1) / n).floor() as i32 - cv.ty).max(0);

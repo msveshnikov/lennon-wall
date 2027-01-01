@@ -293,6 +293,10 @@ func _on_action(a: String) -> void:
 	match a:
 		"stencil":
 			ui.toggle_stencils()
+		"history":
+			ui.toggle_menu()
+			if OS.has_feature("web"):
+				JavaScriptBridge.eval("window.open('history/','_blank')||(location.href='history/')", true)
 		"menu":
 			_end()
 			ui.toggle_menu()

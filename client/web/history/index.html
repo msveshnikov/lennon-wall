@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<title>Стена Леннона: таймлапс | Lennon Wall timelapse</title>
+<meta name="description" content="Как менялась стена Леннона: каждый мазок с самого начала, во времени и в полном качестве. Можно приближать и перематывать.">
+<link rel="canonical" href="https://maxims.top/wall/history/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Maxim's Games">
+<meta property="og:title" content="Стена Леннона: таймлапс">
+<meta property="og:description" content="Как менялась стена: каждый мазок с самого начала. Можно приближать и перематывать.">
+<meta property="og:url" content="https://maxims.top/wall/history/">
+<meta property="og:image" content="https://maxims.top/wall/cover.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#21150d">
+<link rel="icon" href="../index.icon.png">
+<style>
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; background: #17100b; color: #fff6e6; font: 500 15px/1.3 system-ui, sans-serif; user-select: none; -webkit-user-select: none; }
+[hidden] { display: none !important; }
+body { display: flex; flex-direction: column; }
+#stage { position: relative; flex: 1; min-height: 0; background: radial-gradient(90% 70% at 50% 45%, #4a3a2e, #17100b); }
+#view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+#view.drag { cursor: grabbing; }
+#view:focus-visible, button:focus-visible, a:focus-visible, #line:focus-visible { outline: 2px solid #ffd21f; outline-offset: 2px; }
+#top { position: absolute; left: 0; right: 0; top: 0; display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: calc(10px + env(safe-area-inset-top)) calc(10px + env(safe-area-inset-right)) 0 calc(10px + env(safe-area-inset-left)); pointer-events: none; }
+#top > * { pointer-events: auto; }
+#zoom { display: flex; gap: 6px; }
+button, a.b { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 44px; height: 44px; padding: 0 12px; border: 0; border-radius: 10px; background: #33200fe6; color: inherit; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; white-space: nowrap; touch-action: manipulation; }
+button:hover, a.b:hover { background: #4c3119; }
+button[aria-pressed=true] { background: #ffd21f; color: #33200f; }
+button svg, a.b svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+#wait { position: absolute; left: 50%; bottom: 16px; transform: translateX(-50%); padding: 7px 14px; border-radius: 99px; background: #33200fe6; font-weight: 600; white-space: nowrap; }
+#first { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 24px; text-align: center; background: #17100b; transition: opacity .35s; font-weight: 600; }
+#first b { font-size: clamp(26px, 7vw, 42px); line-height: 1.1; }
+#first i { width: min(300px, 70vw); height: 10px; border-radius: 5px; background: #0008; overflow: hidden; }
+#first i::before { content: ""; display: block; height: 100%; background: #d8232f; transform: scaleX(var(--p, 0)); transform-origin: left; transition: transform .2s; }
+#bar { background: linear-gradient(#3a2413, #21150d); border-top: 1px solid #ffdca02e; padding: 10px calc(14px + env(safe-area-inset-right)) calc(12px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left)); display: grid; gap: 8px; }
+#row { display: flex; align-items: center; gap: 8px; }
+#play { width: 52px; background: #d8232f; }
+#play:hover { background: #ee3340; }
+#play svg { fill: currentColor; stroke: none; width: 24px; height: 24px; }
+#when { flex: 1; min-width: 0; line-height: 1.2; padding-left: 4px; }
+#when b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+#when span { font-size: 13px; opacity: .75; font-variant-numeric: tabular-nums; }
+#speed { min-width: 56px; font-variant-numeric: tabular-nums; }
+#line { position: relative; height: 62px; cursor: pointer; touch-action: none; border-radius: 8px; }
+#line canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+#ranges { display: flex; gap: 6px; }
+@media (max-width: 640px) { #speed, #row button:not(#play) { padding: 0 9px; } #row .t, #top .t { display: none; } #when b { font-size: 16px; } #line { height: 54px; } }
+@media (max-height: 420px) { #bar { padding-top: 6px; gap: 4px; } #line { height: 40px; } }
+</style>
+</head>
+<body>
+<main id="stage">
+  <canvas id="view" tabindex="0"></canvas>
+  <div id="top">
+    <a class="b" id="home" href="../"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg><span data-t="home"></span></a>
+    <div id="zoom">
+      <button id="follow" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></svg><span class="t" data-t="follow"></span></button>
+      <button id="in">+</button><button id="out">−</button>
+      <button id="all"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 8h20v8H2zM6 5L2.500 8M18 19l3.500-3"/></svg></button>
+    </div>
+  </div>
+  <div id="wait" role="status" hidden></div>
+  <div id="first" role="status"><b data-t="title"></b><i id="prog"></i><span id="firstText"></span><button id="again" hidden data-t="again"></button></div>
+</main>
+<section id="bar">
+  <div id="ranges" role="group" hidden></div>
+  <div id="line" role="slider" tabindex="0" aria-valuemin="0"><canvas></canvas></div>
+  <div id="row">
+    <button id="play"></button>
+    <div id="when"><b></b><span></span></div>
+    <button id="speed"></button>
+    <button id="share"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M7.500 7L12 3l4.500 4M5 12v8h14v-8"/></svg><span class="t" data-t="share"></span></button>
+  </div>
+</section>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+[Unit]
+Description=Lennon Wall history for the timelapse (maxims.top/wall/history)
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/wall-server
+Environment=DATA=/home/ubuntu/wall-data
+Environment=STATE=/home/ubuntu/wall-history
+Environment=OUT=/var/www/maxims/wall/history/data
+ExecStart=/usr/bin/node --no-warnings history.js
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryMax=2G
+TimeoutStartSec=infinity
