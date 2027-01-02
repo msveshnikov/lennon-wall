@@ -79,6 +79,7 @@ var _hint_t := 0.0
 var _hint_y := 0.0
 var _map := Control.new()
 var _map_live := Control.new()
+var _map_held := false
 var _dots := Control.new()
 var _others := PackedVector2Array()   # где рисуют другие, доли стены
 var _picker: PanelContainer
@@ -263,7 +264,10 @@ func _ready() -> void:
 	_map.draw.connect(func():
 		_map.draw_texture_rect(preload("res://assets/minimap.png"), Rect2(Vector2.ZERO, _map.size), false))
 	_map.gui_input.connect(func(e):
-		if (e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT) or (e is InputEventMouseMotion and e.button_mask & 1):
+		if e is InputEventMouseButton and e.button_index == MOUSE_BUTTON_LEFT:
+			_map_held = e.pressed
+		# Кисть, заехавшая сюда со стены, карту не двигает: нажать надо на самой карте
+		if _map_held and (e is InputEventMouseButton or (e is InputEventMouseMotion and e.button_mask & 1)):
 			go_to.emit((e.position / _map.size).clamp(Vector2.ZERO, Vector2.ONE)))
 	add_child(_map)
 	_map_live.mouse_filter = Control.MOUSE_FILTER_IGNORE

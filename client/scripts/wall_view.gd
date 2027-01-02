@@ -56,6 +56,9 @@ func layout(s: Vector2, free: Rect2, ratio: float) -> void:
 	cam.fov = rad_to_deg(2.0 * atan(tan_v()))
 	_clamp()
 
+func place() -> Array:
+	return [center, ppm, screen]
+
 func to_wall(p: Vector2) -> Vector2:
 	var m := _screen_to_m(p)
 	return Vector2(m.x, WALL.y - m.y) * PXM

@@ -47,6 +47,7 @@ var down_at := Vector2.ZERO
 var moved := 0.0
 var pointer := Vector2.ZERO    # где палец или мышь, точки экрана
 var drawing := false
+var begun_at: Array = []       # где стояла камера, когда начали мазок
 var bucket_wait := false
 var bucket_ready := 0.0
 var pole := Vector2.ZERO
@@ -296,7 +297,8 @@ func _on_action(a: String) -> void:
 		"history":
 			ui.toggle_menu()
 			if OS.has_feature("web"):
-				JavaScriptBridge.eval("window.open('history/','_blank')||(location.href='history/')", true)
+				# На телефоне в этой же вкладке: игра за спиной таймлапса держала бы всю свою память
+				JavaScriptBridge.eval("(matchMedia('(pointer: coarse)').matches||!window.open('history/','_blank'))&&(location.href='history/')", true)
 		"menu":
 			_end()
 			ui.toggle_menu()
@@ -386,6 +388,21 @@ func _tell_view(dt: float) -> void:
 		net.look(r, view.lod)
 
 # ---------- ввод ----------
+
+## Начатое на стене ведём до конца сами: под кнопками и мини-картой движение пальца иначе досталось бы им
+func _input(e: InputEvent) -> void:
+	if autotest and autotest.running:
+		return
+	var mine := false
+	if e is InputEventScreenDrag or (e is InputEventScreenTouch and not e.pressed):
+		mine = touches.has(e.index)
+	elif e is InputEventMouseMotion:
+		mine = mouse_down or mouse_pan or picking or not touches.is_empty()
+	elif e is InputEventMouseButton and not e.pressed and e.device != InputEvent.DEVICE_ID_EMULATION:
+		mine = (e.button_index == MOUSE_BUTTON_LEFT and (mouse_down or picking)) or (e.button_index in [MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT] and mouse_pan)
+	if mine:
+		_unhandled_input(e)
+		get_viewport().set_input_as_handled()
 
 func _unhandled_input(e: InputEvent) -> void:
 	if autotest and autotest.running:
@@ -519,7 +536,7 @@ func _mouse_button(e: InputEventMouseButton) -> void:
 				mouse_pan = false
 				mouse_down = false
 		MOUSE_BUTTON_MIDDLE, MOUSE_BUTTON_RIGHT:
-			mouse_pan = e.pressed
+			mouse_pan = e.pressed and not drawing   # посреди мазка стену не двигаем
 		MOUSE_BUTTON_WHEEL_UP, MOUSE_BUTTON_WHEEL_DOWN:
 			if e.pressed:
 				_wheel(1.0 if e.button_index == MOUSE_BUTTON_WHEEL_UP else -1.0, e)
@@ -536,7 +553,7 @@ func _wheel(k: float, e: InputEventMouseButton) -> void:
 		hand_angle += k * TAU / 32.0
 	elif e.shift_pressed:
 		ui.set_size_value(ui.size_value() + k * 0.05)
-	else:
+	elif not drawing:   # задетое посреди мазка колесо увело бы стену из-под кисти
 		view.zoom_at(e.position, pow(1.18, k))
 
 func _mouse_move(e: InputEventMouseMotion) -> void:
@@ -617,7 +634,9 @@ func _drag(p: Vector2, old: Vector2) -> void:
 		card.place()
 	elif drawing and stroke and WallUI.TOOLS[tool_i] != "pole":
 		# Мыши на 1000 Гц прореживаем
-		if Time.get_ticks_usec() - last_us >= 4000:
+		if _slipped():
+			_begin(p)
+		elif Time.get_ticks_usec() - last_us >= 4000:
 			_add(_eighth(p))
 
 func _release(p: Vector2) -> void:
@@ -643,9 +662,13 @@ func _release(p: Vector2) -> void:
 		"pole":
 			pole_stop = 0.3
 		_:
-			if stroke and _eighth(p) != last_pt:
+			if stroke and not _slipped() and _eighth(p) != last_pt:
 				_add(_eighth(p))
 			_end()
+
+## Стена сдвинулась под кистью (повернули телефон, сменилось окно): прежнюю точку с новой не соединяем, вышла бы черта через всю стену
+func _slipped() -> bool:
+	return view.place() != begun_at
 
 func _eighth(p: Vector2) -> Vector2i:
 	return _on_wall(view.to_wall(p))
@@ -683,6 +706,7 @@ func _begin(p: Vector2) -> void:
 	stroke.hold = true
 	outbox.add(stroke)
 	frames.clear()
+	begun_at = view.place()
 	pole = view.to_wall(p)
 	pole_v = Vector2.ZERO
 	pole_t = 0.0
@@ -787,6 +811,12 @@ func _run_drips(dt: float) -> void:
 
 ## Валик на палке: тяжёлый, отстаёт от руки и покачивается
 func _run_pole(dt: float) -> void:
+	if _slipped():
+		if pole_stop >= 0.0:
+			_end()
+		else:
+			_begin(pointer)
+		return
 	pole_t += dt
 	var goal := view.to_wall(pointer)
 	var n := maxi(ceili(dt / 0.008), 1)

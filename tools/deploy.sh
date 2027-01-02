@@ -31,6 +31,7 @@ rsync -a --delete --exclude manifest.json build/base/ $W/base/ && cp build/base/
 rsync -a --delete build/web/sfx/ $W/sfx/
 # Движок большой: сжатый заранее отдаёт nginx (gzip_static), иначе он сжимал бы его заново для каждого пришедшего, секунда процессора
 gzip -9 -c build/web/index.wasm > $W/index.wasm.gz.tmp && mv $W/index.wasm.gz.tmp $W/index.wasm.gz
-cp build/web/{load.js,sound.js,decode.js,decode.wasm,index.*,cover.jpg} $W/; rm -f $W/index.png
+# На стене рисуют и во время выкладки: сперва копии рядом, потом подмена всех разом, чтобы никто не скачал половину файла
+rsync -a --checksum --delay-updates --exclude index.png build/web/{load.js,sound.js,decode.js,decode.wasm,index.*,cover.jpg} $W/; rm -f $W/index.png
 # Таймлапс: страница; её данные в history/data пишет служба wall-history
 mkdir -p $W/history && cp build/web/history/{index.html,app.js} $W/history/
