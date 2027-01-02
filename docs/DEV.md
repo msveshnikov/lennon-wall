@@ -62,7 +62,7 @@
 
 ## Дашборд (Grafana, «Стена Леннона», uid lennon-wall)
 - `server/metrics.js`, служба `wall-metrics`, порт 172.17.0.1:8098 (виден только докеру). Сервер стены не трогает: читает журнал стены, слушает строки `wall-server` через journalctl. Перезапускать можно когда угодно
-- Числа забирает Prometheus раз в 10 с (задание `wall` в `~/tales/prometheus/prometheus.yml`, перечитать: `docker kill -s HUP tales-prometheus-1`). Лента `{"feed":"paint"|"visit"}` идёт в journald и оттуда в Loki. Картинка всей стены: `/var/www/maxims/wall/now.webp`, раз в минуту, если стена изменилась
+- Числа забирает Prometheus раз в 10 с (задание `wall` в `~/tales/prometheus/prometheus.yml`, перечитать: `docker exec tales-prometheus-1 kill -HUP 1`; не `docker kill -s HUP`: после него докер считает контейнер остановленным вручную и не поднимает при перезагрузке сервера). Лента `{"feed":"paint"|"visit"}` идёт в journald и оттуда в Loki. Картинка всей стены: `/var/www/maxims/wall/now.webp`, раз в минуту, если стена изменилась
 - Страну и устройство художника служба узнаёт по совпадению: замер `frames` приходит сразу за концом его мазка. Строки сервера `in` и `out` знают точно
 - Панели: `python3 tools/grafana/dashboard.py` пишет дашборд целиком, правки мышью в самой Grafana этим сотрутся
 - Клиент шлёт `{"t":"load","sec":…}`: сколько прошло от открытия страницы до стены
