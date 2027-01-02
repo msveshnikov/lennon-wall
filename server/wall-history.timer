@@ -4,7 +4,7 @@ Description=Lennon Wall history, every few minutes
 [Timer]
 OnBootSec=3min
 OnActiveSec=10s
-OnUnitInactiveSec=5min
+OnUnitInactiveSec=15min
 
 [Install]
 WantedBy=timers.target
