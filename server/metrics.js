@@ -43,7 +43,7 @@ function heard(o, t, now) {
     if (o.own) return;
     const p = person(o, t); p.on = false;
     if (o.u) vote(o.u, o.id, 1e6);
-    if (now && o.sec >= 5) log({ feed: 'visit', t, who: o.u ? '№' + o.u : 'гость', from: land(p.cc), os: OS[p.os] || '?', min: +(o.sec / 60).toFixed(1), n: o.strokes });
+    if (now && o.sec >= 5) log({ feed: 'visit', t: Math.round(t), who: o.u ? '№' + o.u : 'гость', from: land(p.cc), os: OS[p.os] || (o.u ? known(o.u).os : '?'), min: +(o.sec / 60).toFixed(1), n: o.strokes });
   } else if (o.ev === 'tiles') {
     sum.tiles += o.files; sum.tileMb += o.mb; sum.sentMb += o.sentMb; sum.paintMs += o.paintMs;
     Object.assign(last, { t, lag: o.lagMs, slow: o.slowestMs });
