@@ -1,0 +1,19 @@
+[Unit]
+Description=Lennon Wall metrics for Grafana
+After=network.target docker.service wall-server.service
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/wall-server
+Environment=PORT=8098
+Environment=HOST=172.17.0.1
+SyslogIdentifier=wall-feed
+ExecStart=/usr/bin/node --no-warnings metrics.js
+Restart=always
+RestartSec=10
+Nice=10
+MemoryMax=400M
+CPUQuota=40%
+
+[Install]
+WantedBy=multi-user.target

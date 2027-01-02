@@ -60,6 +60,13 @@
 - Перерисовывать в браузере пробовали: в уменьшенном масштабе крапинки краски выходят крупнее настоящих, а в полном это минуты процессора
 - Проверка: `node --no-warnings tests/history.js <копия wall.db> 3000`, страница и звук: `node tests/history_page.js <адрес> <папка>`. Таблицы текстур: `$P tools/history_tex.py build/history_tex`
 
+## Дашборд (Grafana, «Стена Леннона», uid lennon-wall)
+- `server/metrics.js`, служба `wall-metrics`, порт 172.17.0.1:8098 (виден только докеру). Сервер стены не трогает: читает журнал стены, слушает строки `wall-server` через journalctl. Перезапускать можно когда угодно
+- Числа забирает Prometheus раз в 10 с (задание `wall` в `~/tales/prometheus/prometheus.yml`, перечитать: `docker kill -s HUP tales-prometheus-1`). Лента `{"feed":"paint"|"visit"}` идёт в journald и оттуда в Loki. Картинка всей стены: `/var/www/maxims/wall/now.webp`, раз в минуту, если стена изменилась
+- Страну и устройство художника служба узнаёт по совпадению: замер `frames` приходит сразу за концом его мазка. Строки сервера `in` и `out` знают точно
+- Панели: `python3 tools/grafana/dashboard.py` пишет дашборд целиком, правки мышью в самой Grafana этим сотрутся
+- Клиент шлёт `{"t":"load","sec":…}`: сколько прошло от открытия страницы до стены
+
 ## Копии
 - `~/backup.sh` (cron, 01:00) → `google-drive/backup/wall-<день недели>.tar`, итог в `journalctl -t backup`
 - Восстановить: `tools/restore.sh <файл.tar> <пустая папка>`, затем остановить службу, подменить `~/wall-data`, запустить

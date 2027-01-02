@@ -13,17 +13,19 @@ if [ "${1:-}" = server ]; then
   mkdir -p ~/wall-server/{shared,history} ~/wall-data ~/wall-history
   # Начальный рисунок сменить нельзя: на нём стоит весь журнал
   [ -d ~/wall-data/zero ] || cp -r build/zero ~/wall-data/zero
-  cp -r server/{server,store,painter,geometry,renderer,admin,desk,visits,backup,history}.js server/admin server/package.json server/node_modules ~/wall-server/
+  cp -r server/{server,store,painter,geometry,renderer,admin,desk,visits,backup,history,metrics}.js server/admin server/package.json server/node_modules ~/wall-server/
   cp renderer/target/wasm32-unknown-unknown/release/wall_renderer.wasm ~/wall-server/
+  cp server/now_ground.gz build/web/decode.wasm ~/wall-server/
   cp --remove-destination encoder/target/release/wall-encoder ~/wall-server/
   cp --remove-destination history/target/release/wall-history ~/wall-server/
   cp build/history_tex/* ~/wall-server/history/
   cp client/shared/{stamps.png,brush_config.json} ~/wall-server/shared/
   if ! cmp -s server/wall-server.service /etc/systemd/system/wall-server.service; then sudo cp server/wall-server.service /etc/systemd/system/ && sudo systemctl daemon-reload; fi
-  for u in wall-history.service wall-history.timer; do
+  for u in wall-history.service wall-history.timer wall-metrics.service; do
     if ! cmp -s server/$u /etc/systemd/system/$u; then sudo cp server/$u /etc/systemd/system/ && sudo systemctl daemon-reload; fi
   done
   sudo systemctl enable --now wall-history.timer
+  sudo systemctl enable wall-metrics && sudo systemctl restart wall-metrics # показатели для Grafana, стену не трогает
 fi
 tools/build_web.sh
 rsync -a --delete --exclude manifest.json build/base/ $W/base/ && cp build/base/manifest.json $W/base/

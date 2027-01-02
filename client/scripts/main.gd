@@ -962,6 +962,8 @@ func _run_curtain(dt: float) -> void:
 	if curtain_n >= 3 or (curtain_f > WallCanvas.LODS + 1 and curtain_ft > 0.7) or (placed and curtain_t > 20.0 and canvas.known):
 		js_tiles.show()
 		js_tiles = null
+		if JavaScriptBridge.eval("document.visibilityState", true) == "visible":
+			net.report({"t": "load", "sec": snappedf(float(JavaScriptBridge.eval("performance.now()", true)) / 1000.0, 0.1)})   # от открытия страницы до стены
 		if not no_scale and page.first("seen"):
 			ui.hint(ui.t.hello1 if ui.touch else ui.t.hello0, 7.0)
 		canvas.hurry = false

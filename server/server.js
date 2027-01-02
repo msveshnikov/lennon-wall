@@ -328,6 +328,7 @@ function onMessage(s, b) {
       if (p.tool === 5) spend(s, 'splat', 1);
       if (!s.user) s.user = store.addUser(s.hash);
       lastIp.set(s.user, s.ip);
+      s.drawn++;
       const id = ++strokeId, begin = Buffer.alloc(5 + SIZE);
       begin[0] = 105; begin.writeUInt32LE(id, 1); b.copy(begin, 5, 3);
       const st = { id, s: p, by: s, open: true, begin, log: [], tail: [], tiles: new Set(), box: [Infinity, Infinity, -Infinity, -Infinity], n: 0, last: 0 };
@@ -381,7 +382,7 @@ function onMessage(s, b) {
       let list = [...live.values()].filter((st) => st.by !== s && !s.known.has(st.id) && st.log.length && (first ? hits(st.box, s.view) : sees(s, st.box)));
       if (first && s.far) list = list.filter((st) => oldest(st, b[9], b[9]) < st.last).slice(-120);
       for (const st of list) whole(s, st);
-      if (first) { s.placed = true; visits.came(s, sessions.size); send(s, Buffer.from([114])); }
+      if (first) { s.placed = Date.now(); visits.came(s, sessions.size); send(s, Buffer.from([114])); log({ ev: 'in', id: s.id, cc: s.cc, u: s.user || undefined, own: visits.counts(s) ? undefined : 1 }); }
       return;
     }
     case 7: {
@@ -430,7 +431,7 @@ wss.on('connection', (ws, req) => {
   if (closing || sessions.size >= LIMIT.sessions || mine >= LIMIT.perIp) return ws.close(1013, 'busy');
   perIp.set(ip, mine + 1);
   const s = { id: crypto.randomBytes(3).toString('hex'), ws, ip, cc: req.headers['x-country-code'] || '', token: null, hash: null, user: 0, ban: false, ready: false, dead: false,
-    view: null, far: true, known: new Set(), strokes: new Map(), queue: [], wait: 0, timer: null, bucket: {}, seen: Date.now(), alive: true, reports: 0, flags: 0, flagged: new Set(), told: 0, placed: false, pos: null, painted: 0, work: 0, fresh: 0, around: 0, out: [] };
+    view: null, far: true, known: new Set(), strokes: new Map(), queue: [], wait: 0, timer: null, bucket: {}, seen: Date.now(), alive: true, reports: 0, flags: 0, flagged: new Set(), told: 0, placed: 0, drawn: 0, pos: null, painted: 0, work: 0, fresh: 0, around: 0, out: [] };
   sessions.add(s);
   ws.on('message', (d, bin) => { if (bin && !s.dead) { s.queue.push(d); drain(s); } });
   ws.on('pong', () => { s.alive = true; });
@@ -440,6 +441,7 @@ wss.on('connection', (ws, req) => {
     s.dead = true;
     sessions.delete(s);
     visits.save(s);
+    if (s.placed) log({ ev: 'out', id: s.id, cc: s.cc, u: s.user || undefined, sec: Math.round((Date.now() - s.placed) / 1e3), strokes: s.drawn, own: visits.counts(s) ? undefined : 1 });
     for (const st of s.strokes.values()) { if (st.n) finish(st); else { live.delete(st.id); st.open = false; } st.by = null; }
     for (const st of live.values()) if (st.by === s) st.by = null;
     const n = perIp.get(ip) - 1;
