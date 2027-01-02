@@ -9,7 +9,7 @@
 Grab a spray can, draw on the same 20-metre wall as everybody else, and come back tomorrow: your paint is still there.
 
 [![Play in browser](https://img.shields.io/badge/▶_paint-in_browser-ff2d86?style=for-the-badge)](https://maxims.top/wall/)
-[![Trailer](https://img.shields.io/badge/▶_trailer-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/ZT7N0vSUErg)
+[![Trailer](https://img.shields.io/badge/▶_trailer-YouTube-ff0000?style=for-the-badge&logo=youtube&logoColor=white)](https://www.youtube.com/shorts/5T712Rr1pj8)
 [![Timelapse](https://img.shields.io/badge/▶_timelapse-every_stroke-ffd21f?style=for-the-badge)](https://maxims.top/wall/history/)
 ![Godot 4.8](https://img.shields.io/badge/Godot-4.8-478cbf?style=for-the-badge&logo=godotengine&logoColor=white)
 ![Rust](https://img.shields.io/badge/Rust-WASM-dea584?style=for-the-badge&logo=rust&logoColor=black)
@@ -49,4 +49,4 @@ Developer notes, in Russian: [docs/DEV.md](docs/DEV.md), the brush formula: [BRU
 
 ## The talking wall
 
-The 43-second [promo film](https://www.youtube.com/shorts/ZT7N0vSUErg), where the wall speaks for itself, is made by code too: a small Rust renderer for the wall, Blender for the tools, and the real game on the phone screen. See [tools/promo](tools/promo/README.md).
+The 43-second [promo film](https://www.youtube.com/shorts/5T712Rr1pj8), where the wall speaks for itself, is made by code too: a small Rust renderer for the wall, Blender for the tools, and the real game on the phone screen. See [tools/promo](tools/promo/README.md).
